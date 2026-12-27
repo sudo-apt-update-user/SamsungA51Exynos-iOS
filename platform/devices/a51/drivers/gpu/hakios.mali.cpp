@@ -437,7 +437,8 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fStrangers;
 
 	struct mali_buffer * buffer(uint32_t handle);
-	void freeBuffer(struct mali_buffer * b);
+	void detachBuffer(struct mali_buffer * b, struct mali_buffer * out);
+	static void finishFreeBuffer(struct mali_buffer * b);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	IOReturn submit(struct drm_panfrost_submit * request);
 	IOReturn surfaceBuffer(struct hakios_surface * request);
@@ -494,12 +495,31 @@ HakiosMaliUserClient::buffer(uint32_t handle)
 	return &fBuffers[handle - 1];
 }
 
-/* With gMaliLock held: the GPU through with it first (or given up on), then out of its address space, then gone. */
+/* With gMaliLock held: claim ownership of the handle slot so teardown can run without holding gMaliLock. */
 void
-HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
+HakiosMaliUserClient::detachBuffer(struct mali_buffer * b, struct mali_buffer * out)
+{
+	*out = *b;
+	if (fBufferCount > 0) {
+		fBufferCount--;
+	}
+	if (fBufferBytes >= b->size) {
+		fBufferBytes -= b->size;
+	} else {
+		fBufferBytes = 0;
+	}
+	bzero(b, sizeof(*b));
+}
+
+/* Without gMaliLock held: wait for the GPU to finish with the buffer, then unmap and release its backing. */
+void
+HakiosMaliUserClient::finishFreeBuffer(struct mali_buffer * b)
 {
 	uint64_t deadline;
 
+	if (b->address == 0) {
+		return;
+	}
 	clock_interval_to_deadline(MALI_GIVE_BACK_MS, NSEC_PER_MSEC, &deadline);
 	if (b->fence != 0 && !hakios_mali_wait(b->fence, deadline)) {
 		IOLog("HakiosMali: a buffer at %llx is given back while the GPU still has it: kept for good\n", b->address);
@@ -523,8 +543,6 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
 	if (b->surface != NULL) {
 		MiniIOSurfaceDrop(b->surface);
 	}
-	fBufferCount--;
-	fBufferBytes -= b->size;
 	bzero(b, sizeof(*b));
 }
 
@@ -685,49 +703,64 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	uint64_t size = heap ? (request->size + MALI_HEAP_CHUNK - 1) & ~(MALI_HEAP_CHUNK - 1) : round_page_64(request->size);
 	struct mali_buffer * b = NULL;
 	uint32_t handle = 0;
+	uint64_t address = 0;
+	IOBufferMemoryDescriptor * memory = NULL;
+	int heap_idx = -1;
 
 	if (size == 0 || size > MALI_BUFFER_MAX || (heap && (!noexec || size > MALI_HEAP_CHUNKS * MALI_HEAP_CHUNK)) ||
 	    (request->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP))) {
 		return kIOReturnBadArgument;            /* (Linux too: a heap must be NOEXEC) */
 	}
-	IOLockLock(gMaliLock);
-	b = newHandle(&handle);
-	if (b == NULL) {
-		IOLockUnlock(gMaliLock);
-		return kIOReturnNoMemory;
-	}
-	b->address = hakios_mali_address(size, heap || size >= MALI_HEAP_CHUNK ? MALI_HEAP_CHUNK : 4096, !noexec);
-	if (b->address == 0) {
+	/* Allocate backing memory and enter GPU page tables outside gMaliLock so other clients are not stalled. */
+	address = hakios_mali_address(size, heap || size >= MALI_HEAP_CHUNK ? MALI_HEAP_CHUNK : 4096, !noexec);
+	if (address == 0) {
 		IOLog("HakiosMali: no GPU addresses left for %llu bytes\n", size);
-		IOLockUnlock(gMaliLock);
 		return kIOReturnNoMemory;
 	}
 	if (heap) {
 		IOLockLock(gHeapLock);
 		for (int i = 0; i < MALI_HEAPS; i++) {
 			if (gHeaps[i].address == 0) {
-				gHeaps[i].address = b->address;
+				gHeaps[i].address = address;
 				gHeaps[i].size = size;
-				b->heap = i;
+				heap_idx = i;
 				break;
 			}
 		}
 		IOLockUnlock(gHeapLock);
 	} else {
-		b->memory = gpuMemory(size);
+		memory = gpuMemory(size);
 	}
-	if ((heap && b->heap < 0) || (!heap && (b->memory == NULL || !enter(b->memory, b->address, size, noexec)))) {
+	if ((heap && heap_idx < 0) || (!heap && (memory == NULL || !enter(memory, address, size, noexec)))) {
 		IOLog("HakiosMali: no memory for a buffer of %llu bytes (%u buffers, %llu MB with this client)\n", size,
 		    fBufferCount, fBufferBytes >> 20);
-		if (b->memory != NULL) {
-			hakios_mali_unmap(b->address, size);
+		if (memory != NULL) {
+			hakios_mali_unmap(address, size);
 		}
-		hakios_mali_address_free(b->address, size);
-		OSSafeReleaseNULL(b->memory);
-		bzero(b, sizeof(*b));
-		IOLockUnlock(gMaliLock);
+		hakios_mali_address_free(address, size);
+		OSSafeReleaseNULL(memory);
 		return kIOReturnNoMemory;
 	}
+	IOLockLock(gMaliLock);
+	b = newHandle(&handle);
+	if (b == NULL) {
+		IOLockUnlock(gMaliLock);
+		if (heap_idx >= 0) {
+			IOLockLock(gHeapLock);
+			gHeaps[heap_idx].address = 0;
+			gHeaps[heap_idx].size = 0;
+			IOLockUnlock(gHeapLock);
+		}
+		if (memory != NULL) {
+			hakios_mali_unmap(address, size);
+		}
+		hakios_mali_address_free(address, size);
+		OSSafeReleaseNULL(memory);
+		return kIOReturnNoMemory;
+	}
+	b->address = address;
+	b->memory = memory;
+	b->heap = heap_idx;
 	b->size = size;
 	b->flags = request->flags;
 	b->fence = 0;
@@ -747,15 +780,41 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 static uint64_t gSubmitShown, gSubmitFlush, gSubmitRoom, gSubmitAll, gSubmitSurfaceBytes, gSubmitClientBytes;
 static uint32_t gSubmitSurfaces, gSubmitClients, gSubmits, gSubmitShownClean;
 
+struct mali_flush_item {
+	uint32_t                handle;
+	uint8_t *               kernel;
+	IOMemoryDescriptor *    memory;
+	MiniIOSurface *         surface;
+	uint64_t                size;
+	uint32_t                seed;
+	bool                    client;
+};
+
 IOReturn
 HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 {
 	uint64_t t_began = mach_absolute_time(), t_flush = 0, t_room = 0, t_shown = 0;
-	uint32_t handles[256], fence;
+	uint32_t stack_handles[256];
+	uint32_t * handles = stack_handles;
+	uint32_t fence = 0;
 	uint32_t count = request->bo_handle_count;
+	size_t handles_bytes = (size_t) count * sizeof(uint32_t);
 
-	if (request->jc == 0 || count > 65536) {
+	if (request->jc == 0 || count > 65536 || (count > 0 && request->bo_handles == 0)) {
 		return kIOReturnBadArgument;
+	}
+	/* Single snapshot of bo_handles: eliminates 3x copyin overhead and TOCTOU across passes. */
+	if (count > 256) {
+		handles = (uint32_t *) IOMallocData(handles_bytes);
+		if (handles == NULL) {
+			return kIOReturnNoMemory;
+		}
+	}
+	if (count > 0 && copyin((user_addr_t) request->bo_handles, handles, handles_bytes) != 0) {
+		if (handles != stack_handles) {
+			IOFreeData(handles, handles_bytes);
+		}
+		return kIOReturnVMError;
 	}
 	/*
 	 * Not into a surface the display has yet to copy out, or is copying (MiniIOSurfaceWaitShown): CoreAnimation draws its
@@ -766,21 +825,13 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		unsigned found = 0;
 
 		IOLockLock(gMaliLock);
-		for (uint32_t done = 0; done < count && found < 8;) {
-			uint32_t now = count - done > 256 ? 256 : count - done;
+		for (uint32_t i = 0; i < count && found < 8; i++) {
+			struct mali_buffer * b = buffer(handles[i]);
 
-			if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
-				break;
+			if (b != NULL && b->surface != NULL && b->surface->displaying != 0) {
+				b->surface->retain();
+				shown[found++] = b->surface;
 			}
-			for (uint32_t i = 0; i < now && found < 8; i++) {
-				struct mali_buffer * b = buffer(handles[i]);
-
-				if (b != NULL && b->surface != NULL && b->surface->displaying != 0) {
-					b->surface->retain();
-					shown[found++] = b->surface;
-				}
-			}
-			done += now;
 		}
 		IOLockUnlock(gMaliLock);
 		for (unsigned i = 0; i < found; i++) {
@@ -789,12 +840,13 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		}
 	}
 	t_shown = mach_absolute_time();
-	IOLockLock(gMaliLock);
 	/*
 	 * The GPU reads and writes memory, not this processor's cache. What the cache holds of an IOSurface goes out of it
 	 * now: when the surface is said to have changed (its seed), and in any case once in a few milliseconds (not everybody
 	 * who draws into a surface says so); the client's own pages, every time. Buffers made here are write-combined and
 	 * need nothing. As HakiosGPU's submit().
+	 *
+	 * Flush batches run outside gMaliLock (holding retained references) so multi-MB cache cleans never stall other clients.
 	 */
 	uint64_t now_abs = mach_absolute_time(), again;
 	/*
@@ -810,14 +862,15 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		flush_args = true;
 	}
 	nanoseconds_to_absolutetime((uint64_t) push_ms * NSEC_PER_MSEC, &again);
-	for (uint32_t done = 0; done < count;) {
-		uint32_t now = count - done > 256 ? 256 : count - done;
+	bool did_flush = false;
+	IOLockLock(gMaliLock);
+	for (uint32_t cursor = 0; cursor < count;) {
+		struct mali_flush_item batch[32];
+		unsigned nbatch = 0;
 
-		if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
-			break;
-		}
-		for (uint32_t i = 0; i < now; i++) {
-			struct mali_buffer * b = buffer(handles[i]);
+		for (; cursor < count && nbatch < 32; cursor++) {
+			uint32_t h = handles[cursor];
+			struct mali_buffer * b = buffer(h);
 
 			if (b == NULL) {
 				continue;
@@ -838,31 +891,72 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 						gSubmitShownClean++;
 					}
 				} else if (seed != b->seed || now_abs - b->pushed >= again) {
-					b->seed = seed;
-					b->pushed = now_abs;
-					flush_dcache64((addr64_t)(uintptr_t) b->kernel, (unsigned) b->size, FALSE);
-					gSubmitSurfaces++;
-					gSubmitSurfaceBytes += b->size;
+					b->surface->retain();
+					batch[nbatch].handle = h;
+					batch[nbatch].kernel = b->kernel;
+					batch[nbatch].memory = NULL;
+					batch[nbatch].surface = b->surface;
+					batch[nbatch].size = b->size;
+					batch[nbatch].seed = seed;
+					batch[nbatch].client = false;
+					nbatch++;
 				}
-			} else if (b->client) {
-				gSubmitClients++;
-				gSubmitClientBytes += b->size;
-				for (uint64_t offset = 0; offset < b->size;) {
+			} else if (b->client && b->memory != NULL) {
+				b->memory->retain();
+				batch[nbatch].handle = h;
+				batch[nbatch].kernel = NULL;
+				batch[nbatch].memory = b->memory;
+				batch[nbatch].surface = NULL;
+				batch[nbatch].size = b->size;
+				batch[nbatch].seed = 0;
+				batch[nbatch].client = true;
+				nbatch++;
+			}
+		}
+		if (nbatch == 0) {
+			break;
+		}
+		IOLockUnlock(gMaliLock);
+		for (unsigned k = 0; k < nbatch; k++) {
+			if (!batch[k].client) {
+				flush_dcache64((addr64_t)(uintptr_t) batch[k].kernel, (unsigned) batch[k].size, FALSE);
+			} else {
+				for (uint64_t offset = 0; offset < batch[k].size;) {
 					IOByteCount length = 0;
-					addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+					addr64_t phys = batch[k].memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
 
 					if (phys == 0 || length == 0) {
 						break;
 					}
-					length = MIN(length, b->size - offset);
+					length = MIN(length, batch[k].size - offset);
 					flush_dcache64(phys, (unsigned) length, TRUE);
 					offset += length;
 				}
 			}
 		}
-		done += now;
+		__asm__ volatile ("dsb sy");
+		did_flush = true;
+		IOLockLock(gMaliLock);
+		for (unsigned k = 0; k < nbatch; k++) {
+			if (!batch[k].client) {
+				struct mali_buffer * b = buffer(batch[k].handle);
+				if (b != NULL && b->surface == batch[k].surface) {
+					b->seed = batch[k].seed;
+					b->pushed = now_abs;
+				}
+				gSubmitSurfaces++;
+				gSubmitSurfaceBytes += batch[k].size;
+				batch[k].surface->release();
+			} else {
+				gSubmitClients++;
+				gSubmitClientBytes += batch[k].size;
+				batch[k].memory->release();
+			}
+		}
 	}
-	__asm__ volatile ("dsb sy");
+	if (!did_flush) {
+		__asm__ volatile ("dsb sy");
+	}
 	t_flush = mach_absolute_time();
 	/*
 	 * A full queue is waited out here: Mesa does not try a refused submission again (panfrost_batch_submit failed: 16,
@@ -870,36 +964,35 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 */
 	for (int tries = 0; (fence = hakios_mali_submit(request->jc, request->requirements, fWindowServer)) == 0 && tries < 50; tries++) {
 		uint64_t deadline;
+		uint32_t next_fence = hakios_mali_completed() + 1;
+		if (next_fence == 0) {
+			next_fence = 1;                         /* 0 means "already done" in hakios_mali_wait */
+		}
 
 		IOLockUnlock(gMaliLock);
 		clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
-		hakios_mali_wait(hakios_mali_completed() + 1, deadline);
+		hakios_mali_wait(next_fence, deadline);
 		IOLockLock(gMaliLock);
 	}
 	t_room = mach_absolute_time();
 	if (fence == 0) {
 		IOLockUnlock(gMaliLock);
+		if (handles != stack_handles) {
+			IOFreeData(handles, handles_bytes);
+		}
 		IOLog("HakiosMali: the queue stays full: a submission refused\n");
 		return kIOReturnBusy;
 	}
 	/* every buffer it names is the GPU's until this chain is over; a surface remembers it for the display (MiniIOSurfaceDrawn) */
-	for (uint32_t done = 0; done < count;) {
-		uint32_t now = count - done > 256 ? 256 : count - done;
+	for (uint32_t i = 0; i < count; i++) {
+		struct mali_buffer * b = buffer(handles[i]);
 
-		if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
-			break;
-		}
-		for (uint32_t i = 0; i < now; i++) {
-			struct mali_buffer * b = buffer(handles[i]);
-
-			if (b != NULL) {
-				b->fence = fence;
-				if (b->surface != NULL) {
-					b->surface->drawn = fence;
-				}
+		if (b != NULL) {
+			b->fence = fence;
+			if (b->surface != NULL) {
+				b->surface->drawn = fence;
 			}
 		}
-		done += now;
 	}
 	gSubmitShown += t_shown - t_began;
 	gSubmitFlush += t_flush - t_shown;
@@ -907,6 +1000,9 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	gSubmitAll += mach_absolute_time() - t_began;
 	gSubmits++;
 	IOLockUnlock(gMaliLock);
+	if (handles != stack_handles) {
+		IOFreeData(handles, handles_bytes);
+	}
 	request->out_sync = fence;
 	return kIOReturnSuccess;
 }
@@ -915,13 +1011,22 @@ IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
-		IOLockLock(gMaliLock);
-		for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
-			if (fBuffers[i].address != 0) {
-				freeBuffer(&fBuffers[i]);
+		struct mali_buffer detached[32];
+
+		for (uint32_t i = 0; i < MALI_BUFFERS;) {
+			unsigned n = 0;
+
+			IOLockLock(gMaliLock);
+			for (; i < MALI_BUFFERS && n < 32; i++) {
+				if (fBuffers[i].address != 0) {
+					detachBuffer(&fBuffers[i], &detached[n++]);
+				}
+			}
+			IOLockUnlock(gMaliLock);
+			for (unsigned k = 0; k < n; k++) {
+				finishFreeBuffer(&detached[k]);
 			}
 		}
-		IOLockUnlock(gMaliLock);
 	}
 	terminate();
 	return kIOReturnSuccess;
@@ -1079,16 +1184,24 @@ HakiosMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgument
 		IOLockUnlock(gMaliLock);
 		r.madvise.retained = 1;
 		break;
-	case kDrmGemClose:
+	case kDrmGemClose: {
+		struct mali_buffer detached;
+		bool found = false;
+
 		IOLockLock(gMaliLock);
 		b = buffer(r.close.handle);
 		if (b == NULL) {
 			ret = kIOReturnBadArgument;
 		} else {
-			freeBuffer(b);
+			detachBuffer(b, &detached);
+			found = true;
 		}
 		IOLockUnlock(gMaliLock);
+		if (found) {
+			finishFreeBuffer(&detached);
+		}
 		break;
+	}
 	case kHakiosWaitFence:
 		if ((int32_t)(r.waitFence.fence - hakios_mali_submitted()) > 0) {
 			ret = kIOReturnBadArgument;     /* never issued: never over */

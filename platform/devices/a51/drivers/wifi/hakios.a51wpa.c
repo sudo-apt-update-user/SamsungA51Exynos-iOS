@@ -39,6 +39,7 @@ typedef struct {
 #define A51WPA_IGNORED  0               /* not for us, or a repeat: no reply */
 #define A51WPA_M2       2               /* reply: message 2 */
 #define A51WPA_M4       4               /* reply: message 4; the PTK's TK and the GTK are ready */
+#define A51WPA_G2       6               /* reply: group key message 2; a rotated GTK is ready */
 #define A51WPA_FAILED   -1              /* w->failure says why */
 
 void a51wpa_pmk(const char *passphrase, size_t passphrase_length, const uint8_t *ssid, size_t ssid_length, uint8_t pmk[32]);
@@ -471,9 +472,33 @@ reply(a51wpa_t *w, const uint8_t *request, uint16_t info, const uint8_t *nonce, 
 		memcpy(out + K_NONCE, nonce, 32);
 	}
 	put_be16(out + K_DATA_LENGTH, (uint16_t)data_length);
-	memcpy(out + K_DATA, data, data_length);
+	if (data != NULL && data_length > 0) {
+		memcpy(out + K_DATA, data, data_length);
+	}
 	mic(w->ptk, out, length);
 	return length;
+}
+
+static int
+extract_gtk(a51wpa_t *w, const uint8_t *plain, size_t plain_len)
+{
+	/* the elements: the GTK KDE is dd len 00-0f-ac 01, then key id (bits 0-1), a reserved byte, the GTK */
+	w->gtk_length = 0;
+	for (size_t e = 0; e + 2 <= plain_len && e + 2 + plain[e + 1] <= plain_len; e += 2 + plain[e + 1]) {
+		if (plain[e] == 0xdd && plain[e + 1] >= 6 + 16 && plain[e + 2] == 0x00 && plain[e + 3] == 0x0f &&
+		    plain[e + 4] == 0xac && plain[e + 5] == 0x01) {
+			w->gtk_id = plain[e + 6] & 3;
+			w->gtk_length = (size_t)(plain[e + 1] - 6);
+			if (w->gtk_length > sizeof(w->gtk)) {
+				w->gtk_length = sizeof(w->gtk);
+			}
+			memcpy(w->gtk, plain + e + 8, w->gtk_length);
+		}
+		if (plain[e] == 0xdd && plain[e + 1] == 0) {
+			break;                          /* padding */
+		}
+	}
+	return w->gtk_length != 0;
 }
 
 int
@@ -484,15 +509,50 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
 		return A51WPA_IGNORED;
 	}
 	uint16_t info = be16(frame + K_INFO), data_length = be16(frame + K_DATA_LENGTH);
-	if ((size_t)K_DATA + data_length > length || !(info & INFO_PAIRWISE) || !(info & INFO_ACK)) {
+	if ((size_t)K_DATA + data_length > length || !(info & INFO_ACK)) {
 		return A51WPA_IGNORED;
 	}
 	if ((info & INFO_VERSION) != 2) {
+		if (!(info & INFO_PAIRWISE)) {
+			return A51WPA_IGNORED;
+		}
 		w->failure = "key descriptor version is not 2 (HMAC-SHA-1/AES): not handled";
 		return A51WPA_FAILED;
 	}
 	if (w->have_replay && memcmp(frame + K_REPLAY, w->replay, 8) <= 0) {
 		return A51WPA_IGNORED;                  /* an old or repeated counter */
+	}
+
+	/* Group Key Handshake Message 1 (IEEE 802.11-2016 12.7.7): AP rotates GTK after 4-way handshake. */
+	if (!(info & INFO_PAIRWISE)) {
+		if (w->state < 4 || !(info & INFO_MIC) || !(info & INFO_SECURE) || !(info & INFO_ENCRYPTED) ||
+		    data_length < 24 || length > 512) {
+			return A51WPA_IGNORED;
+		}
+		uint8_t check[512], digest[16], plain[256];
+		memcpy(check, frame, length);
+		memcpy(digest, frame + K_MIC, 16);
+		mic(w->ptk, check, length);
+		int mic_bad = memcmp(check + K_MIC, digest, 16) != 0;
+		memset(check, 0, sizeof(check));
+		if (mic_bad) {
+			return A51WPA_IGNORED;          /* silently discard forged/corrupt group rekey */
+		}
+		if ((size_t)data_length - 8 > sizeof(plain) ||
+		    a51wpa_unwrap(w->ptk + 16, frame + K_DATA, data_length, plain) != 0) {
+			memset(plain, 0, sizeof(plain));
+			return A51WPA_IGNORED;
+		}
+		int got_gtk = extract_gtk(w, plain, (size_t)data_length - 8);
+		memset(plain, 0, sizeof(plain));
+		if (!got_gtk) {
+			return A51WPA_IGNORED;
+		}
+		memcpy(w->gtk_rsc, frame + K_RSC, 8);
+		memcpy(w->replay, frame + K_REPLAY, 8);
+		w->have_replay = 1;
+		*out_length = reply(w, frame, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, out);
+		return A51WPA_G2;
 	}
 
 	if (!(info & INFO_MIC)) {
@@ -519,7 +579,9 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
 	memcpy(check, frame, length);
 	memcpy(digest, frame + K_MIC, 16);
 	mic(w->ptk, check, length);
-	if (memcmp(check + K_MIC, digest, 16) != 0) {
+	int mic_bad = memcmp(check + K_MIC, digest, 16) != 0;
+	memset(check, 0, sizeof(check));
+	if (mic_bad) {
 		w->failure = "message 3's MIC is wrong: the passphrase or the SSID does not match";
 		return A51WPA_FAILED;
 	}
@@ -529,33 +591,20 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
 	}
 	uint8_t plain[256];
 	if ((size_t)data_length - 8 > sizeof(plain) || a51wpa_unwrap(w->ptk + 16, frame + K_DATA, data_length, plain) != 0) {
+		memset(plain, 0, sizeof(plain));
 		w->failure = "message 3's key data does not unwrap";
 		return A51WPA_FAILED;
 	}
-	/* the elements: the GTK KDE is dd len 00-0f-ac 01, then key id (bits 0-1), a reserved byte, the GTK */
-	w->gtk_length = 0;
-	for (size_t e = 0; e + 2 <= (size_t)data_length - 8 && e + 2 + plain[e + 1] <= (size_t)data_length - 8;
-	    e += 2 + plain[e + 1]) {
-		if (plain[e] == 0xdd && plain[e + 1] >= 6 + 16 && plain[e + 2] == 0x00 && plain[e + 3] == 0x0f &&
-		    plain[e + 4] == 0xac && plain[e + 5] == 0x01) {
-			w->gtk_id = plain[e + 6] & 3;
-			w->gtk_length = plain[e + 1] - 6;
-			if (w->gtk_length > sizeof(w->gtk)) {
-				w->gtk_length = sizeof(w->gtk);
-			}
-			memcpy(w->gtk, plain + e + 8, w->gtk_length);
-		}
-		if (plain[e] == 0xdd && plain[e + 1] == 0) {
-			break;                          /* padding */
-		}
-	}
-	if (w->gtk_length == 0) {
+	int got_gtk = extract_gtk(w, plain, (size_t)data_length - 8);
+	memset(plain, 0, sizeof(plain));
+	if (!got_gtk) {
 		w->failure = "message 3 carries no GTK";
 		return A51WPA_FAILED;
 	}
 	memcpy(w->gtk_rsc, frame + K_RSC, 8);
 	memcpy(w->replay, frame + K_REPLAY, 8);
 	*out_length = reply(w, frame, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, out);
+	memset(w->pmk, 0, sizeof(w->pmk));              /* PTK kept for GTK rekeying; PMK no longer needed */
 	w->state = 4;
 	return A51WPA_M4;
 }

@@ -1,0 +1,1266 @@
+diff --git a/platform/devices/a51/drivers/gpu/hakios.a51gpu.c b/platform/devices/a51/drivers/gpu/hakios.a51gpu.c
+index 4f7a7cb..6b92a44 100644
+--- a/platform/devices/a51/drivers/gpu/hakios.a51gpu.c
++++ b/platform/devices/a51/drivers/gpu/hakios.a51gpu.c
+@@ -451,6 +451,8 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
+ extern void gic_v3_spi_mask(uint32_t intid);
+ extern void gic_v3_spi_unmask(uint32_t intid);
+ extern uint64_t gic_v3_spi_count(uint32_t intid);
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
++    thread_t *new_thread);
+ 
+ /* iokit/Kernel/hakios.mali.cpp */
+ extern void HakiosMaliStart(void);
+@@ -659,21 +661,40 @@ as_command(uint32_t command)
+ 	mwr(AS_COMMAND(0), command);
+ }
+ 
++/*
++ * Panfrost's lock_region() encoding: `width` is the log2 of the aligned region size (minimum 32 KB = 2^15).
++ * Mask `va` to `1 << width` BEFORE storing `width - 1` in the low bits, matching Mali LPAE / Bifrost TRM.
++ */
++static uint64_t
++mali_lock_region(uint64_t va, uint64_t size)
++{
++	if (size == 0) {
++		return 0;
++	}
++	uint64_t end = va + size;
++	if (end < va) {
++		end = ~0ull;
++	}
++	uint64_t diff = va ^ (end - 1);
++	uint32_t width = diff != 0 ? (uint32_t)(64 - __builtin_clzll(diff)) : 15u;
++	if (width < 15u) {
++		width = 15u;                    /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
++	}
++	if (width > 48u) {
++		width = 48u;
++	}
++	uint64_t base = va & ~((1ull << width) - 1);
++	return base | (uint64_t)(width - 1u);
++}
++
+ /* Panfrost's lock_region() and FLUSH_PT: the GPU forgets what it knew of these entries (and a stalled access retries). */
+ static void
+ as_flush(uint64_t va, uint64_t size)
+ {
+-	uint64_t end = va + size, region;
+-	uint32_t width = 64 - __builtin_clzll(va ^ (end - 1));
+-
+ 	if (size == 0 || mali_as_faulty) {
+ 		return;
+ 	}
+-	if (width < 15) {
+-		width = 15;                     /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
+-	}
+-	width -= 1;
+-	region = (va & ~((1ull << width) - 1)) | width;
++	uint64_t region = mali_lock_region(va, size);
+ 	mwr(AS_LOCKADDR_LO(0), (uint32_t)region);
+ 	mwr(AS_LOCKADDR_HI(0), (uint32_t)(region >> 32));
+ 	as_command(AS_COMMAND_LOCK);
+@@ -714,6 +735,7 @@ bool
+ hakios_mali_map(uint64_t va, uint64_t phys, uint64_t size, bool noexec)
+ {
+ 	bool ok = true;
++	uintptr_t dirty_line = 0;
+ 
+ 	lck_mtx_lock(&mali_lock);
+ 	for (uint64_t off = 0; off < size; off += 4096) {
+@@ -723,7 +745,15 @@ hakios_mali_map(uint64_t va, uint64_t phys, uint64_t size, bool noexec)
+ 			ok = false;
+ 			break;
+ 		}
+-		pte_set(pte, (phys + off) | MALI_PTE_LEAF | (noexec ? MALI_PTE_XN : 0));
++		*pte = (phys + off) | MALI_PTE_LEAF | (noexec ? MALI_PTE_XN : 0);
++		uintptr_t line = (uintptr_t)pte & ~(uintptr_t)63u;
++		if (dirty_line != 0 && dirty_line != line) {
++			__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
++		}
++		dirty_line = line;
++	}
++	if (dirty_line != 0) {
++		__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
+ 	}
+ 	__asm__ volatile ("dsb sy");
+ 	lck_mtx_unlock(&mali_lock);
+@@ -741,14 +771,24 @@ hakios_mali_mapped(uint64_t va, uint64_t size)
+ void
+ hakios_mali_unmap(uint64_t va, uint64_t size)
+ {
++	uintptr_t dirty_line = 0;
++
+ 	lck_mtx_lock(&mali_lock);
+ 	for (uint64_t off = 0; off < size; off += 4096) {
+ 		uint64_t *pte = mali_pte(va + off, false);
+ 
+ 		if (pte != NULL && *pte != 0) {
+-			pte_set(pte, 0);
++			*pte = 0;
++			uintptr_t line = (uintptr_t)pte & ~(uintptr_t)63u;
++			if (dirty_line != 0 && dirty_line != line) {
++				__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
++			}
++			dirty_line = line;
+ 		}
+ 	}
++	if (dirty_line != 0) {
++		__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
++	}
+ 	__asm__ volatile ("dsb sy");
+ 	as_flush(va, size);
+ 	lck_mtx_unlock(&mali_lock);
+@@ -892,6 +932,10 @@ mali_retire(bool ok)
+ 	mali_done_waiting = mali_queue_count != 0;
+ 	mali_completed = mali_running;
+ 	mali_running = 0;
++	/* Start the next queued chain before waking waiters so the GPU runs in parallel with userland wakeup. */
++	if (ok && mali_queue_count != 0 && !mali_reset_wanted) {
++		mali_start_next();
++	}
+ 	thread_wakeup((event_t)&mali_completed);
+ }
+ 
+@@ -900,10 +944,12 @@ uint32_t
+ hakios_mali_submit(uint64_t jc, uint32_t requirements, bool window_server)
+ {
+ 	uint32_t fence = 0;
++	bool wake_worker = false;
+ 
+ 	lck_mtx_lock(&mali_lock);
+ 	if (mali_kept && mali_queue_count < MALI_QUEUE && jc != 0) {
+ 		uint32_t at = (mali_queue_head + mali_queue_count) % MALI_QUEUE;
++		bool was_idle = (mali_running == 0);
+ 
+ 		fence = ++mali_submitted;
+ 		if (fence == 0) {
+@@ -917,8 +963,13 @@ hakios_mali_submit(uint64_t jc, uint32_t requirements, bool window_server)
+ 			mali_window_server_jobs++;
+ 		}
+ 		mali_start_next();
++		wake_worker = was_idle && mali_running != 0 && !mali_irq_attached[1];
+ 	}
+ 	lck_mtx_unlock(&mali_lock);
++	if (wake_worker) {
++		os_atomic_or(&mali_irq_pending, 1u << 3, release);
++		thread_wakeup((event_t)&mali_irq_pending);
++	}
+ 	return fence;
+ }
+ 
+@@ -1277,33 +1328,6 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
+ 		uint32_t pending = os_atomic_xchg(&mali_irq_pending, 0, acquire);
+ 		uint64_t deadline;
+ 
+-		if (report && mach_absolute_time() >= next_report) {
+-			next_report = mach_absolute_time() + report_interval;
+-			a51_report("a51gpu: kept GPU: %u jobs given, %u over, %u failed, %u queued; interrupts GPU %llu JOB %llu MMU %llu "
+-			    "(attached %d%d%d); heap faults %u, resets %u; self-test: %s\n", mali_submitted, mali_completed,
+-			    mali_failed, mali_queue_count, gic_v3_spi_count(IRQ_GPU), gic_v3_spi_count(IRQ_JOB),
+-			    gic_v3_spi_count(IRQ_MMU), attached[0], attached[1], attached[2], mali_heap_faults, mali_resets,
+-			    HakiosMaliSelfTest());
+-			if (mali_clock_state[0]) {
+-				a51_report("a51gpu: clock: %s\n", mali_clock_state);
+-			}
+-			{
+-				uint64_t busy_ns, gap_ns;
+-				absolutetime_to_nanoseconds(mali_busy_abs, &busy_ns);
+-				absolutetime_to_nanoseconds(mali_gap_abs, &gap_ns);
+-				a51_report("a51gpu: lately: %u chains, %llu us each on the GPU on the average; %u gaps between one done and the next "
+-				    "started while it waited, %llu us each\n", mali_busy_jobs, mali_busy_jobs ? busy_ns / mali_busy_jobs / 1000 : 0,
+-				    mali_gap_jobs, mali_gap_jobs ? gap_ns / mali_gap_jobs / 1000 : 0);
+-				mali_busy_abs = mali_gap_abs = 0;
+-				mali_busy_jobs = mali_gap_jobs = 0;
+-			}
+-			cpu_clocks_say();
+-			tmu_say();
+-			for (uint32_t t = mali_trouble_count > 4 ? mali_trouble_count - 4 : 0; t < mali_trouble_count; t++) {
+-				a51_report("a51gpu: trouble %u of %u: %s\n", t + 1, mali_trouble_count, mali_trouble[t % 4]);
+-			}
+-		}
+-
+ 		for (uint32_t i = 0; i < 3; i++) {
+ 			if ((pending & (1u << i)) && !mali_irq_seen[i]) {
+ 				mali_irq_seen[i] = true;
+@@ -1330,11 +1354,59 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
+ 				gic_v3_spi_unmask(IRQ_GPU + i);
+ 			}
+ 		}
++		/* Periodic status report runs AFTER active jobs are serviced so console I/O never stalls GPU scheduling. */
++		bool do_report = report && mach_absolute_time() >= next_report;
++		uint32_t r_sub = 0, r_comp = 0, r_fail = 0, r_q = 0, r_hf = 0, r_rst = 0, r_bj = 0, r_gj = 0, r_tc = 0;
++		uint64_t r_ba = 0, r_ga = 0;
++		if (do_report) {
++			next_report = mach_absolute_time() + report_interval;
++			r_sub = mali_submitted;
++			r_comp = mali_completed;
++			r_fail = mali_failed;
++			r_q = mali_queue_count;
++			r_hf = mali_heap_faults;
++			r_rst = mali_resets;
++			r_ba = mali_busy_abs;
++			r_ga = mali_gap_abs;
++			r_bj = mali_busy_jobs;
++			r_gj = mali_gap_jobs;
++			r_tc = mali_trouble_count;
++			mali_busy_abs = mali_gap_abs = 0;
++			mali_busy_jobs = mali_gap_jobs = 0;
++		}
++		if (do_report) {
++			lck_mtx_unlock(&mali_lock);
++			a51_report("a51gpu: kept GPU: %u jobs given, %u over, %u failed, %u queued; interrupts GPU %llu JOB %llu MMU %llu "
++			    "(attached %d%d%d); heap faults %u, resets %u; self-test: %s\n", r_sub, r_comp,
++			    r_fail, r_q, gic_v3_spi_count(IRQ_GPU), gic_v3_spi_count(IRQ_JOB),
++			    gic_v3_spi_count(IRQ_MMU), attached[0], attached[1], attached[2], r_hf, r_rst,
++			    HakiosMaliSelfTest());
++			if (mali_clock_state[0]) {
++				a51_report("a51gpu: clock: %s\n", mali_clock_state);
++			}
++			{
++				uint64_t busy_ns, gap_ns;
++				absolutetime_to_nanoseconds(r_ba, &busy_ns);
++				absolutetime_to_nanoseconds(r_ga, &gap_ns);
++				a51_report("a51gpu: lately: %u chains, %llu us each on the GPU on the average; %u gaps between one done and the next "
++				    "started while it waited, %llu us each\n", r_bj, r_bj ? busy_ns / r_bj / 1000 : 0,
++				    r_gj, r_gj ? gap_ns / r_gj / 1000 : 0);
++			}
++			cpu_clocks_say();
++			tmu_say();
++			for (uint32_t t = r_tc > 4 ? r_tc - 4 : 0; t < r_tc; t++) {
++				a51_report("a51gpu: trouble %u of %u: %s\n", t + 1, r_tc, mali_trouble[t % 4]);
++			}
++			if (os_atomic_load(&mali_irq_pending, acquire) != 0) {
++				continue;
++			}
++			lck_mtx_lock(&mali_lock);
++		}
+ 		/* while a chain runs, look again in 2 ms whether an interrupt came or not; otherwise sleep until one does */
+ 		clock_interval_to_deadline(mali_running ? 2 : 1000, NSEC_PER_MSEC, &deadline);
+ 		assert_wait_deadline((event_t)&mali_irq_pending, THREAD_UNINT, deadline);
+ 		lck_mtx_unlock(&mali_lock);
+-		if (os_atomic_load(&mali_irq_pending, relaxed) != 0) {
++		if (os_atomic_load(&mali_irq_pending, acquire) != 0) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+ 		} else {
+ 			thread_block(THREAD_CONTINUE_NULL);
+@@ -1349,7 +1421,8 @@ mali_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	thread_t thread;
+ 
+-	if (kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
++	if (kernel_thread_start_priority(mali_worker, NULL, 92, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "a51gpu-worker");
+ 		thread_deallocate(thread);
+ 	}
+ }
+diff --git a/platform/devices/a51/drivers/gpu/hakios.mali.cpp b/platform/devices/a51/drivers/gpu/hakios.mali.cpp
+index bc1ab9c..4affbfb 100644
+--- a/platform/devices/a51/drivers/gpu/hakios.mali.cpp
++++ b/platform/devices/a51/drivers/gpu/hakios.mali.cpp
+@@ -437,7 +437,8 @@ class HakiosMaliUserClient : public IOUserClient
+ 	uint32_t                fStrangers;
+ 
+ 	struct mali_buffer * buffer(uint32_t handle);
+-	void freeBuffer(struct mali_buffer * b);
++	void detachBuffer(struct mali_buffer * b, struct mali_buffer * out);
++	static void finishFreeBuffer(struct mali_buffer * b);
+ 	IOReturn createBO(struct drm_panfrost_create_bo * request);
+ 	IOReturn submit(struct drm_panfrost_submit * request);
+ 	IOReturn surfaceBuffer(struct hakios_surface * request);
+@@ -494,12 +495,31 @@ HakiosMaliUserClient::buffer(uint32_t handle)
+ 	return &fBuffers[handle - 1];
+ }
+ 
+-/* With gMaliLock held: the GPU through with it first (or given up on), then out of its address space, then gone. */
++/* With gMaliLock held: claim ownership of the handle slot so teardown can run without holding gMaliLock. */
+ void
+-HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
++HakiosMaliUserClient::detachBuffer(struct mali_buffer * b, struct mali_buffer * out)
++{
++	*out = *b;
++	if (fBufferCount > 0) {
++		fBufferCount--;
++	}
++	if (fBufferBytes >= b->size) {
++		fBufferBytes -= b->size;
++	} else {
++		fBufferBytes = 0;
++	}
++	bzero(b, sizeof(*b));
++}
++
++/* Without gMaliLock held: wait for the GPU to finish with the buffer, then unmap and release its backing. */
++void
++HakiosMaliUserClient::finishFreeBuffer(struct mali_buffer * b)
+ {
+ 	uint64_t deadline;
+ 
++	if (b->address == 0) {
++		return;
++	}
+ 	clock_interval_to_deadline(MALI_GIVE_BACK_MS, NSEC_PER_MSEC, &deadline);
+ 	if (b->fence != 0 && !hakios_mali_wait(b->fence, deadline)) {
+ 		IOLog("HakiosMali: a buffer at %llx is given back while the GPU still has it: kept for good\n", b->address);
+@@ -523,8 +543,6 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
+ 	if (b->surface != NULL) {
+ 		MiniIOSurfaceDrop(b->surface);
+ 	}
+-	fBufferCount--;
+-	fBufferBytes -= b->size;
+ 	bzero(b, sizeof(*b));
+ }
+ 
+@@ -685,49 +703,64 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
+ 	uint64_t size = heap ? (request->size + MALI_HEAP_CHUNK - 1) & ~(MALI_HEAP_CHUNK - 1) : round_page_64(request->size);
+ 	struct mali_buffer * b = NULL;
+ 	uint32_t handle = 0;
++	uint64_t address = 0;
++	IOBufferMemoryDescriptor * memory = NULL;
++	int heap_idx = -1;
+ 
+ 	if (size == 0 || size > MALI_BUFFER_MAX || (heap && (!noexec || size > MALI_HEAP_CHUNKS * MALI_HEAP_CHUNK)) ||
+ 	    (request->flags & ~(PANFROST_BO_NOEXEC | PANFROST_BO_HEAP))) {
+ 		return kIOReturnBadArgument;            /* (Linux too: a heap must be NOEXEC) */
+ 	}
+-	IOLockLock(gMaliLock);
+-	b = newHandle(&handle);
+-	if (b == NULL) {
+-		IOLockUnlock(gMaliLock);
+-		return kIOReturnNoMemory;
+-	}
+-	b->address = hakios_mali_address(size, heap || size >= MALI_HEAP_CHUNK ? MALI_HEAP_CHUNK : 4096, !noexec);
+-	if (b->address == 0) {
++	/* Allocate backing memory and enter GPU page tables outside gMaliLock so other clients are not stalled. */
++	address = hakios_mali_address(size, heap || size >= MALI_HEAP_CHUNK ? MALI_HEAP_CHUNK : 4096, !noexec);
++	if (address == 0) {
+ 		IOLog("HakiosMali: no GPU addresses left for %llu bytes\n", size);
+-		IOLockUnlock(gMaliLock);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	if (heap) {
+ 		IOLockLock(gHeapLock);
+ 		for (int i = 0; i < MALI_HEAPS; i++) {
+ 			if (gHeaps[i].address == 0) {
+-				gHeaps[i].address = b->address;
++				gHeaps[i].address = address;
+ 				gHeaps[i].size = size;
+-				b->heap = i;
++				heap_idx = i;
+ 				break;
+ 			}
+ 		}
+ 		IOLockUnlock(gHeapLock);
+ 	} else {
+-		b->memory = gpuMemory(size);
++		memory = gpuMemory(size);
+ 	}
+-	if ((heap && b->heap < 0) || (!heap && (b->memory == NULL || !enter(b->memory, b->address, size, noexec)))) {
++	if ((heap && heap_idx < 0) || (!heap && (memory == NULL || !enter(memory, address, size, noexec)))) {
+ 		IOLog("HakiosMali: no memory for a buffer of %llu bytes (%u buffers, %llu MB with this client)\n", size,
+ 		    fBufferCount, fBufferBytes >> 20);
+-		if (b->memory != NULL) {
+-			hakios_mali_unmap(b->address, size);
++		if (memory != NULL) {
++			hakios_mali_unmap(address, size);
+ 		}
+-		hakios_mali_address_free(b->address, size);
+-		OSSafeReleaseNULL(b->memory);
+-		bzero(b, sizeof(*b));
++		hakios_mali_address_free(address, size);
++		OSSafeReleaseNULL(memory);
++		return kIOReturnNoMemory;
++	}
++	IOLockLock(gMaliLock);
++	b = newHandle(&handle);
++	if (b == NULL) {
+ 		IOLockUnlock(gMaliLock);
++		if (heap_idx >= 0) {
++			IOLockLock(gHeapLock);
++			gHeaps[heap_idx].address = 0;
++			gHeaps[heap_idx].size = 0;
++			IOLockUnlock(gHeapLock);
++		}
++		if (memory != NULL) {
++			hakios_mali_unmap(address, size);
++		}
++		hakios_mali_address_free(address, size);
++		OSSafeReleaseNULL(memory);
+ 		return kIOReturnNoMemory;
+ 	}
++	b->address = address;
++	b->memory = memory;
++	b->heap = heap_idx;
+ 	b->size = size;
+ 	b->flags = request->flags;
+ 	b->fence = 0;
+@@ -747,16 +780,42 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
+ static uint64_t gSubmitShown, gSubmitFlush, gSubmitRoom, gSubmitAll, gSubmitSurfaceBytes, gSubmitClientBytes;
+ static uint32_t gSubmitSurfaces, gSubmitClients, gSubmits, gSubmitShownClean;
+ 
++struct mali_flush_item {
++	uint32_t                handle;
++	uint8_t *               kernel;
++	IOMemoryDescriptor *    memory;
++	MiniIOSurface *         surface;
++	uint64_t                size;
++	uint32_t                seed;
++	bool                    client;
++};
++
+ IOReturn
+ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ {
+ 	uint64_t t_began = mach_absolute_time(), t_flush = 0, t_room = 0, t_shown = 0;
+-	uint32_t handles[256], fence;
++	uint32_t stack_handles[256];
++	uint32_t * handles = stack_handles;
++	uint32_t fence = 0;
+ 	uint32_t count = request->bo_handle_count;
++	size_t handles_bytes = (size_t) count * sizeof(uint32_t);
+ 
+-	if (request->jc == 0 || count > 65536) {
++	if (request->jc == 0 || count > 65536 || (count > 0 && request->bo_handles == 0)) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/* Single snapshot of bo_handles: eliminates 3x copyin overhead and TOCTOU across passes. */
++	if (count > 256) {
++		handles = (uint32_t *) IOMallocData(handles_bytes);
++		if (handles == NULL) {
++			return kIOReturnNoMemory;
++		}
++	}
++	if (count > 0 && copyin((user_addr_t) request->bo_handles, handles, handles_bytes) != 0) {
++		if (handles != stack_handles) {
++			IOFreeData(handles, handles_bytes);
++		}
++		return kIOReturnVMError;
++	}
+ 	/*
+ 	 * Not into a surface the display has yet to copy out, or is copying (MiniIOSurfaceWaitShown): CoreAnimation draws its
+ 	 * next frame into the one being shown otherwise, and the panel gets it half drawn. 50 ms at the most.
+@@ -766,21 +825,13 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 		unsigned found = 0;
+ 
+ 		IOLockLock(gMaliLock);
+-		for (uint32_t done = 0; done < count && found < 8;) {
+-			uint32_t now = count - done > 256 ? 256 : count - done;
+-
+-			if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
+-				break;
+-			}
+-			for (uint32_t i = 0; i < now && found < 8; i++) {
+-				struct mali_buffer * b = buffer(handles[i]);
++		for (uint32_t i = 0; i < count && found < 8; i++) {
++			struct mali_buffer * b = buffer(handles[i]);
+ 
+-				if (b != NULL && b->surface != NULL && b->surface->displaying != 0) {
+-					b->surface->retain();
+-					shown[found++] = b->surface;
+-				}
++			if (b != NULL && b->surface != NULL && b->surface->displaying != 0) {
++				b->surface->retain();
++				shown[found++] = b->surface;
+ 			}
+-			done += now;
+ 		}
+ 		IOLockUnlock(gMaliLock);
+ 		for (unsigned i = 0; i < found; i++) {
+@@ -789,12 +840,13 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 		}
+ 	}
+ 	t_shown = mach_absolute_time();
+-	IOLockLock(gMaliLock);
+ 	/*
+ 	 * The GPU reads and writes memory, not this processor's cache. What the cache holds of an IOSurface goes out of it
+ 	 * now: when the surface is said to have changed (its seed), and in any case once in a few milliseconds (not everybody
+ 	 * who draws into a surface says so); the client's own pages, every time. Buffers made here are write-combined and
+ 	 * need nothing. As HakiosGPU's submit().
++	 *
++	 * Flush batches run outside gMaliLock (holding retained references) so multi-MB cache cleans never stall other clients.
+ 	 */
+ 	uint64_t now_abs = mach_absolute_time(), again;
+ 	/*
+@@ -810,14 +862,15 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 		flush_args = true;
+ 	}
+ 	nanoseconds_to_absolutetime((uint64_t) push_ms * NSEC_PER_MSEC, &again);
+-	for (uint32_t done = 0; done < count;) {
+-		uint32_t now = count - done > 256 ? 256 : count - done;
++	bool did_flush = false;
++	IOLockLock(gMaliLock);
++	for (uint32_t cursor = 0; cursor < count;) {
++		struct mali_flush_item batch[32];
++		unsigned nbatch = 0;
+ 
+-		if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
+-			break;
+-		}
+-		for (uint32_t i = 0; i < now; i++) {
+-			struct mali_buffer * b = buffer(handles[i]);
++		for (; cursor < count && nbatch < 32; cursor++) {
++			uint32_t h = handles[cursor];
++			struct mali_buffer * b = buffer(h);
+ 
+ 			if (b == NULL) {
+ 				continue;
+@@ -838,31 +891,72 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 						gSubmitShownClean++;
+ 					}
+ 				} else if (seed != b->seed || now_abs - b->pushed >= again) {
+-					b->seed = seed;
+-					b->pushed = now_abs;
+-					flush_dcache64((addr64_t)(uintptr_t) b->kernel, (unsigned) b->size, FALSE);
+-					gSubmitSurfaces++;
+-					gSubmitSurfaceBytes += b->size;
++					b->surface->retain();
++					batch[nbatch].handle = h;
++					batch[nbatch].kernel = b->kernel;
++					batch[nbatch].memory = NULL;
++					batch[nbatch].surface = b->surface;
++					batch[nbatch].size = b->size;
++					batch[nbatch].seed = seed;
++					batch[nbatch].client = false;
++					nbatch++;
+ 				}
+-			} else if (b->client) {
+-				gSubmitClients++;
+-				gSubmitClientBytes += b->size;
+-				for (uint64_t offset = 0; offset < b->size;) {
++			} else if (b->client && b->memory != NULL) {
++				b->memory->retain();
++				batch[nbatch].handle = h;
++				batch[nbatch].kernel = NULL;
++				batch[nbatch].memory = b->memory;
++				batch[nbatch].surface = NULL;
++				batch[nbatch].size = b->size;
++				batch[nbatch].seed = 0;
++				batch[nbatch].client = true;
++				nbatch++;
++			}
++		}
++		if (nbatch == 0) {
++			break;
++		}
++		IOLockUnlock(gMaliLock);
++		for (unsigned k = 0; k < nbatch; k++) {
++			if (!batch[k].client) {
++				flush_dcache64((addr64_t)(uintptr_t) batch[k].kernel, (unsigned) batch[k].size, FALSE);
++			} else {
++				for (uint64_t offset = 0; offset < batch[k].size;) {
+ 					IOByteCount length = 0;
+-					addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
++					addr64_t phys = batch[k].memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+ 
+ 					if (phys == 0 || length == 0) {
+ 						break;
+ 					}
+-					length = MIN(length, b->size - offset);
++					length = MIN(length, batch[k].size - offset);
+ 					flush_dcache64(phys, (unsigned) length, TRUE);
+ 					offset += length;
+ 				}
+ 			}
+ 		}
+-		done += now;
++		__asm__ volatile ("dsb sy");
++		did_flush = true;
++		IOLockLock(gMaliLock);
++		for (unsigned k = 0; k < nbatch; k++) {
++			if (!batch[k].client) {
++				struct mali_buffer * b = buffer(batch[k].handle);
++				if (b != NULL && b->surface == batch[k].surface) {
++					b->seed = batch[k].seed;
++					b->pushed = now_abs;
++				}
++				gSubmitSurfaces++;
++				gSubmitSurfaceBytes += batch[k].size;
++				batch[k].surface->release();
++			} else {
++				gSubmitClients++;
++				gSubmitClientBytes += batch[k].size;
++				batch[k].memory->release();
++			}
++		}
++	}
++	if (!did_flush) {
++		__asm__ volatile ("dsb sy");
+ 	}
+-	__asm__ volatile ("dsb sy");
+ 	t_flush = mach_absolute_time();
+ 	/*
+ 	 * A full queue is waited out here: Mesa does not try a refused submission again (panfrost_batch_submit failed: 16,
+@@ -870,36 +964,35 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 	 */
+ 	for (int tries = 0; (fence = hakios_mali_submit(request->jc, request->requirements, fWindowServer)) == 0 && tries < 50; tries++) {
+ 		uint64_t deadline;
++		uint32_t next_fence = hakios_mali_completed() + 1;
++		if (next_fence == 0) {
++			next_fence = 1;                         /* 0 means "already done" in hakios_mali_wait */
++		}
+ 
+ 		IOLockUnlock(gMaliLock);
+ 		clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+-		hakios_mali_wait(hakios_mali_completed() + 1, deadline);
++		hakios_mali_wait(next_fence, deadline);
+ 		IOLockLock(gMaliLock);
+ 	}
+ 	t_room = mach_absolute_time();
+ 	if (fence == 0) {
+ 		IOLockUnlock(gMaliLock);
++		if (handles != stack_handles) {
++			IOFreeData(handles, handles_bytes);
++		}
+ 		IOLog("HakiosMali: the queue stays full: a submission refused\n");
+ 		return kIOReturnBusy;
+ 	}
+ 	/* every buffer it names is the GPU's until this chain is over; a surface remembers it for the display (MiniIOSurfaceDrawn) */
+-	for (uint32_t done = 0; done < count;) {
+-		uint32_t now = count - done > 256 ? 256 : count - done;
++	for (uint32_t i = 0; i < count; i++) {
++		struct mali_buffer * b = buffer(handles[i]);
+ 
+-		if (copyin((user_addr_t)(request->bo_handles + done * sizeof(uint32_t)), handles, now * sizeof(uint32_t)) != 0) {
+-			break;
+-		}
+-		for (uint32_t i = 0; i < now; i++) {
+-			struct mali_buffer * b = buffer(handles[i]);
+-
+-			if (b != NULL) {
+-				b->fence = fence;
+-				if (b->surface != NULL) {
+-					b->surface->drawn = fence;
+-				}
++		if (b != NULL) {
++			b->fence = fence;
++			if (b->surface != NULL) {
++				b->surface->drawn = fence;
+ 			}
+ 		}
+-		done += now;
+ 	}
+ 	gSubmitShown += t_shown - t_began;
+ 	gSubmitFlush += t_flush - t_shown;
+@@ -907,6 +1000,9 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
+ 	gSubmitAll += mach_absolute_time() - t_began;
+ 	gSubmits++;
+ 	IOLockUnlock(gMaliLock);
++	if (handles != stack_handles) {
++		IOFreeData(handles, handles_bytes);
++	}
+ 	request->out_sync = fence;
+ 	return kIOReturnSuccess;
+ }
+@@ -915,13 +1011,22 @@ IOReturn
+ HakiosMaliUserClient::clientClose(void)
+ {
+ 	if (fBuffers != NULL) {
+-		IOLockLock(gMaliLock);
+-		for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+-			if (fBuffers[i].address != 0) {
+-				freeBuffer(&fBuffers[i]);
++		struct mali_buffer detached[32];
++
++		for (uint32_t i = 0; i < MALI_BUFFERS;) {
++			unsigned n = 0;
++
++			IOLockLock(gMaliLock);
++			for (; i < MALI_BUFFERS && n < 32; i++) {
++				if (fBuffers[i].address != 0) {
++					detachBuffer(&fBuffers[i], &detached[n++]);
++				}
++			}
++			IOLockUnlock(gMaliLock);
++			for (unsigned k = 0; k < n; k++) {
++				finishFreeBuffer(&detached[k]);
+ 			}
+ 		}
+-		IOLockUnlock(gMaliLock);
+ 	}
+ 	terminate();
+ 	return kIOReturnSuccess;
+@@ -1079,16 +1184,24 @@ HakiosMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgument
+ 		IOLockUnlock(gMaliLock);
+ 		r.madvise.retained = 1;
+ 		break;
+-	case kDrmGemClose:
++	case kDrmGemClose: {
++		struct mali_buffer detached;
++		bool found = false;
++
+ 		IOLockLock(gMaliLock);
+ 		b = buffer(r.close.handle);
+ 		if (b == NULL) {
+ 			ret = kIOReturnBadArgument;
+ 		} else {
+-			freeBuffer(b);
++			detachBuffer(b, &detached);
++			found = true;
+ 		}
+ 		IOLockUnlock(gMaliLock);
++		if (found) {
++			finishFreeBuffer(&detached);
++		}
+ 		break;
++	}
+ 	case kHakiosWaitFence:
+ 		if ((int32_t)(r.waitFence.fence - hakios_mali_submitted()) > 0) {
+ 			ret = kIOReturnBadArgument;     /* never issued: never over */
+diff --git a/platform/devices/a51/drivers/wifi/hakios.a51wifi.c b/platform/devices/a51/drivers/wifi/hakios.a51wifi.c
+index 5718d76..8c60a35 100644
+--- a/platform/devices/a51/drivers/wifi/hakios.a51wifi.c
++++ b/platform/devices/a51/drivers/wifi/hakios.a51wifi.c
+@@ -1067,6 +1067,18 @@ step7_take(const uint8_t *sig, uint32_t sig_length, const uint8_t *data, uint32_
+ 			int r = a51wpa_frame(f + 14, n - 14, out, &out_length);
+ 			if (r == 2 || r == 4) {
+ 				send_eapol(out, out_length, r == 4);
++			} else if (r == 6 && link.connected) {
++				/* Group Key Handshake (GTK rotation): reply with G2 and install the new group key. */
++				uint8_t tk[16], gtk[32], rsc[8];
++				int gtk_id = 0;
++				size_t gtk_length = a51wpa_keys(tk, gtk, &gtk_id, rsc);
++				send_eapol(out, out_length, false);
++				if (gtk_length >= 16 && gtk_length <= 32) {
++					send_key((uint16_t)gtk_id, 0, link.bssid, rsc, link.cipher_group, gtk, (uint32_t)gtk_length);
++				}
++				bzero(tk, sizeof(tk));
++				bzero(gtk, sizeof(gtk));
++				return;
+ 			}
+ 			if (r != 0) {
+ 				link.wpa_result = r;
+@@ -1214,10 +1226,13 @@ static bool
+ a51_wpa2_ccmp(const uint8_t *rsn, uint32_t length)
+ {
+ 	static const uint8_t group_ccmp[] = { 0x00, 0x0f, 0xac, 4 };
++	static const uint8_t group_tkip[] = { 0x00, 0x0f, 0xac, 2 };
+ 	uint32_t at = 8;
+ 
+ 	if (length < 20 || rsn[0] != 0x30 || rsn[1] + 2u != length ||
+-	    rsn[2] != 1 || rsn[3] != 0 || memcmp(rsn + 4, group_ccmp, sizeof(group_ccmp)) != 0) {
++	    rsn[2] != 1 || rsn[3] != 0 ||
++	    (memcmp(rsn + 4, group_ccmp, sizeof(group_ccmp)) != 0 &&
++	     memcmp(rsn + 4, group_tkip, sizeof(group_tkip)) != 0)) {
+ 		return false;
+ 	}
+ 	if (!rsn_has(rsn, length, &at, 4) || !rsn_has(rsn, length, &at, 2)) {
+@@ -1226,6 +1241,19 @@ a51_wpa2_ccmp(const uint8_t *rsn, uint32_t length)
+ 	return at == length || (at + 2 <= length && !(rsn[at] & 0x40)); /* management frame protection required */
+ }
+ 
++/* Build our 22-byte WPA2-PSK/CCMP RSN IE echoing the AP's group cipher (CCMP or TKIP for 2.4 GHz mixed APs). */
++static void
++a51_build_rsn(uint8_t out[22], const uint8_t group_cipher[4])
++{
++	static const uint8_t base[22] = {
++		0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
++		0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
++		0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00
++	};
++	memcpy(out, base, sizeof(base));
++	memcpy(out + 4, group_cipher, 4);
++}
++
+ static void
+ wifi_step7(vm_offset_t mbox)
+ {
+@@ -1261,8 +1289,8 @@ wifi_step7(vm_offset_t mbox)
+ 		return;
+ 	}
+ 	memcpy(link.cipher_group, ap + 4, 4);
+-	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+-		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
++	uint8_t rsn[22];
++	a51_build_rsn(rsn, link.cipher_group);
+ 
+ 	if (!have_pmk) {
+ 		a51wpa_pmk(psk, strlen(psk), (const uint8_t *)ssid, ssid_length, pmk);
+@@ -1710,35 +1738,33 @@ svc_cancel_scan(void)
+ 	svc_event("scan cancel confirm %d", result);
+ }
+ 
+-/* Passive MLME-ADD-SCAN.req as step 6, over the requested channels. */
+-static int
+-svc_op_scan(const struct hakios_sta_scan *what)
++/*
++ * Build MLME-ADD-SCAN.req payload: Samsung timing IE, channel-list IE, and (when `active` is true) standard 802.11
++ * Probe Request elements (SSID + Supported Rates + Extended Supported Rates). Returns payload length, or 0 if no
++ * requested channels match or the buffer cannot hold the elements.
++ */
++static uint32_t
++a51_build_scan_data(const struct hakios_sta_scan *what, bool active, uint8_t *data, size_t data_cap)
+ {
+-	uint8_t req[36], data[260];
++	static const uint8_t timing[] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	static const uint8_t list_header[] = { 0xdd, 0x05, 0x00, 0x16, 0x32, 0x01, 0x02 };
++	static const uint8_t supp_rates[] = { 0x01, 0x08, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
++	static const uint8_t ext_rates[] = { 0x32, 0x04, 0x30, 0x48, 0x60, 0x6c };
+ 	uint32_t n = 0;
+-	/* always passive for now: an active scan wants the probe request's elements (rates, capabilities) that wpa_supplicant
+-	 * hands Samsung's driver, and the first one tried, without them, was followed by a silent firmware */
+-	if (!svc_on || svc.phase == HAKIOS_STA_OFF) {
+-		return ENETDOWN;
+-	}
+ 
+-	bzero(req, sizeof(req));
+-	req[0] = MLME_ADD_SCAN_REQ & 0xff;
+-	req[1] = MLME_ADD_SCAN_REQ >> 8;
+-	req[4] = FAPI_SENDER & 0xff;
+-	req[5] = FAPI_SENDER >> 8;
+-	req[12] = SCAN_ID & 0xff;
+-	req[13] = SCAN_ID >> 8;
+-	req[14] = 2;                                    /* full scan */
+-	svc_station_address(req + 16);
+-	req[22] = 0x04;                                 /* real-time reports */
+-	static const uint8_t timing[] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++	if (data_cap < sizeof(timing) + sizeof(list_header)) {
++		return 0;
++	}
+ 	memcpy(data + n, timing, sizeof(timing));
+ 	n += sizeof(timing);
+ 	uint32_t list = n;
+-	static const uint8_t list_header[] = { 0xdd, 0x05, 0x00, 0x16, 0x32, 0x01, 0x02 };
+ 	memcpy(data + n, list_header, sizeof(list_header));
+ 	n += sizeof(list_header);
++	size_t reserve = 0;
++	if (active) {
++		size_t ssid_len = (what != NULL && what->ssid_length <= 32) ? what->ssid_length : 0;
++		reserve = 2 + ssid_len + sizeof(supp_rates) + sizeof(ext_rates);
++	}
+ 	for (int band = 0; band < 2; band++) {
+ 		const uint16_t *c = band ? svc_channels_5g : svc_channels_2g;
+ 		size_t count = band ? sizeof(svc_channels_5g) / 2 : sizeof(svc_channels_2g) / 2;
+@@ -1748,18 +1774,54 @@ svc_op_scan(const struct hakios_sta_scan *what)
+ 			for (unsigned k = 0; what != NULL && k < what->frequency_count && k < 64; k++) {
+ 				wanted |= what->frequencies[k] == mhz;
+ 			}
+-			if (!wanted || n + 3 > sizeof(data)) {
++			if (!wanted || n + 3 + reserve > data_cap) {
+ 				continue;
+ 			}
++			bool passive_only = !active || (band == 0 && c[i] > 11) || (band == 1 && channel_radar(c[i]));
+ 			data[n++] = (uint8_t)((2 * mhz) & 0xff);
+ 			data[n++] = (uint8_t)((2 * mhz) >> 8);
+-			data[n++] = 0x01;                         /* FAPI_SCANPOLICY_PASSIVE */
++			data[n++] = passive_only ? 0x01 : 0x00;         /* 0x01: FAPI_SCANPOLICY_PASSIVE; 0x00: active */
+ 		}
+ 	}
+ 	data[list + 1] = (uint8_t)(n - list - 2);
+ 	if (n - list == sizeof(list_header)) {
+-		return EINVAL;                          /* none of the channels asked for */
++		return 0;                                       /* none of the channels asked for */
++	}
++	if (active) {
++		uint8_t ssid_len = (what != NULL && what->ssid_length <= 32) ? what->ssid_length : 0;
++		data[n++] = 0x00;                               /* 802.11 SSID IE (directed or wildcard) */
++		data[n++] = ssid_len;
++		if (ssid_len > 0) {
++			memcpy(data + n, what->ssid, ssid_len);
++			n += ssid_len;
++		}
++		memcpy(data + n, supp_rates, sizeof(supp_rates));
++		n += sizeof(supp_rates);
++		memcpy(data + n, ext_rates, sizeof(ext_rates));
++		n += sizeof(ext_rates);
++	}
++	return n;
++}
++
++static int
++svc_scan_once(const struct hakios_sta_scan *what, bool active)
++{
++	uint8_t req[36], data[320];
++	uint32_t n = a51_build_scan_data(what, active, data, sizeof(data));
++
++	if (n == 0) {
++		return EINVAL;
+ 	}
++	bzero(req, sizeof(req));
++	req[0] = MLME_ADD_SCAN_REQ & 0xff;
++	req[1] = MLME_ADD_SCAN_REQ >> 8;
++	req[4] = FAPI_SENDER & 0xff;
++	req[5] = FAPI_SENDER >> 8;
++	req[12] = SCAN_ID & 0xff;
++	req[13] = SCAN_ID >> 8;
++	req[14] = 2;                                    /* full scan */
++	svc_station_address(req + 16);
++	req[22] = 0x04;                                 /* real-time reports */
+ 
+ 	if (svc_vif_lost && svc_vif_up) {
+ 		(void)svc_vif(false);
+@@ -1809,11 +1871,37 @@ svc_op_scan(const struct hakios_sta_scan *what)
+ 	scan_last_error = error;
+ 	scan_last_cached = scan_cached;
+ 	lck_mtx_unlock(&scan_lock);
+-	svc_event("scan: error %d, confirm %d, done %d, %u reports, %u new, %u cached",
+-	    error, cfm, done, scan_frames, scan_count, scan_cached);
++	svc_event("scan (%s): error %d, confirm %d, done %d, %u reports, %u new, %u cached",
++	    active ? "active" : "passive", error, cfm, done, scan_frames, scan_count, scan_cached);
+ 	return error;
+ }
+ 
++/* MLME-ADD-SCAN.req over requested channels; opt-in active scan (a51wifi_active_scan=1) falls back to passive on error. */
++static int
++svc_op_scan(const struct hakios_sta_scan *what)
++{
++	static uint32_t active_opt = 0;
++	static bool active_parsed = false;
++	static bool active_broken = false;
++
++	if (!svc_on || svc.phase == HAKIOS_STA_OFF) {
++		return ENETDOWN;
++	}
++	if (!active_parsed) {
++		PE_parse_boot_argn("a51wifi_active_scan", &active_opt, sizeof(active_opt));
++		active_parsed = true;
++	}
++	if (active_opt != 0 && !active_broken) {
++		int err = svc_scan_once(what, true);
++		if (err == 0 || err == EINVAL || !svc_on) {
++			return err;
++		}
++		active_broken = true;
++		svc_event("active scan failed (%d); falling back to passive scan", err);
++	}
++	return svc_scan_once(what, false);
++}
++
+ static void
+ fill_bss(struct hakios_sta_bss *bss, uint32_t i)
+ {
+@@ -1888,7 +1976,7 @@ svc_op_join(const struct hakios_sta_join *what)
+ 	/* the access point: of that name (and that BSSID, if one is given), heard best (5 GHz counted 15 dB better: step 7
+ 	 * joined there, and the 2.4 GHz side answered NOT_ALLOWED); a scan first if none was heard; the next on a refusal */
+ 	int error = ENOENT;
+-	static uint8_t tried[SCAN_MAX];
++	uint8_t tried[SCAN_MAX];
+ 	bzero(tried, sizeof(tried));
+ 	for (int attempt = 0; attempt < 3; attempt++) {
+ 		int result = svc_join_one(what, tried, attempt == 0);
+@@ -1956,10 +2044,10 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan)
+ 	link_m4_at = 0;
+ 	memcpy(link.bssid, scan_cache[best].bssid, 6);
+ 	link.open = open;
+-	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+-		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
++	uint8_t rsn[22];
+ 	if (!link.open) {
+ 		memcpy(link.cipher_group, scan_cache[best].rsn + 4, 4);
++		a51_build_rsn(rsn, link.cipher_group);
+ 		if (what->passphrase_length > 0) {
+ 			a51wpa_pmk((const char *)what->passphrase, what->passphrase_length, what->ssid, what->ssid_length, pmk);
+ 		} else {
+@@ -2033,12 +2121,13 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan)
+ 			svc_disconnect();
+ 		}
+ 		a51wpa_forget();
+-		/* keep VIF alive for retries */
++		/* Recreate the station VIF before the next attempt so a refused association does not taint retries. */
++		svc_vif_lost = true;
+ 		svc.phase = HAKIOS_STA_IDLE;
+ 		svc.last_error = error;
+ 		return error;
+ 	}
+-	a51wpa_forget();
++	/* Keep a51wpa PTK/replay alive while connected so periodic AP GTK rekeying succeeds without disconnects. */
+ 	svc.phase = HAKIOS_STA_JOINED;
+ 	hakios_net_link_state(true);
+ 	svc_event("joined (%s); en0's link is up", link.open ? "open" : "WPA2, keys set");
+@@ -2421,6 +2510,7 @@ svc_run(vm_offset_t mbox)
+ 			svc.phase = HAKIOS_STA_IDLE;
+ 			svc.last_error = ECONNRESET;
+ 			link.connected = false;
++			a51wpa_forget();
+ 			hakios_net_link_state(false);
+ 			hakios_sta_lost(ECONNRESET);
+ 			svc_vif_lost = true;            /* deleted and added again before the next join */
+diff --git a/platform/devices/a51/drivers/wifi/hakios.a51wpa.c b/platform/devices/a51/drivers/wifi/hakios.a51wpa.c
+index 69c4b7e..aea0fbe 100644
+--- a/platform/devices/a51/drivers/wifi/hakios.a51wpa.c
++++ b/platform/devices/a51/drivers/wifi/hakios.a51wpa.c
+@@ -39,6 +39,7 @@ typedef struct {
+ #define A51WPA_IGNORED  0               /* not for us, or a repeat: no reply */
+ #define A51WPA_M2       2               /* reply: message 2 */
+ #define A51WPA_M4       4               /* reply: message 4; the PTK's TK and the GTK are ready */
++#define A51WPA_G2       6               /* reply: group key message 2; a rotated GTK is ready */
+ #define A51WPA_FAILED   -1              /* w->failure says why */
+ 
+ void a51wpa_pmk(const char *passphrase, size_t passphrase_length, const uint8_t *ssid, size_t ssid_length, uint8_t pmk[32]);
+@@ -471,11 +472,35 @@ reply(a51wpa_t *w, const uint8_t *request, uint16_t info, const uint8_t *nonce,
+ 		memcpy(out + K_NONCE, nonce, 32);
+ 	}
+ 	put_be16(out + K_DATA_LENGTH, (uint16_t)data_length);
+-	memcpy(out + K_DATA, data, data_length);
++	if (data != NULL && data_length > 0) {
++		memcpy(out + K_DATA, data, data_length);
++	}
+ 	mic(w->ptk, out, length);
+ 	return length;
+ }
+ 
++static int
++extract_gtk(a51wpa_t *w, const uint8_t *plain, size_t plain_len)
++{
++	/* the elements: the GTK KDE is dd len 00-0f-ac 01, then key id (bits 0-1), a reserved byte, the GTK */
++	w->gtk_length = 0;
++	for (size_t e = 0; e + 2 <= plain_len && e + 2 + plain[e + 1] <= plain_len; e += 2 + plain[e + 1]) {
++		if (plain[e] == 0xdd && plain[e + 1] >= 6 + 16 && plain[e + 2] == 0x00 && plain[e + 3] == 0x0f &&
++		    plain[e + 4] == 0xac && plain[e + 5] == 0x01) {
++			w->gtk_id = plain[e + 6] & 3;
++			w->gtk_length = (size_t)(plain[e + 1] - 6);
++			if (w->gtk_length > sizeof(w->gtk)) {
++				w->gtk_length = sizeof(w->gtk);
++			}
++			memcpy(w->gtk, plain + e + 8, w->gtk_length);
++		}
++		if (plain[e] == 0xdd && plain[e + 1] == 0) {
++			break;                          /* padding */
++		}
++	}
++	return w->gtk_length != 0;
++}
++
+ int
+ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t *out_length)
+ {
+@@ -484,10 +509,13 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
+ 		return A51WPA_IGNORED;
+ 	}
+ 	uint16_t info = be16(frame + K_INFO), data_length = be16(frame + K_DATA_LENGTH);
+-	if ((size_t)K_DATA + data_length > length || !(info & INFO_PAIRWISE) || !(info & INFO_ACK)) {
++	if ((size_t)K_DATA + data_length > length || !(info & INFO_ACK)) {
+ 		return A51WPA_IGNORED;
+ 	}
+ 	if ((info & INFO_VERSION) != 2) {
++		if (!(info & INFO_PAIRWISE)) {
++			return A51WPA_IGNORED;
++		}
+ 		w->failure = "key descriptor version is not 2 (HMAC-SHA-1/AES): not handled";
+ 		return A51WPA_FAILED;
+ 	}
+@@ -495,6 +523,38 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
+ 		return A51WPA_IGNORED;                  /* an old or repeated counter */
+ 	}
+ 
++	/* Group Key Handshake Message 1 (IEEE 802.11-2016 12.7.7): AP rotates GTK after 4-way handshake. */
++	if (!(info & INFO_PAIRWISE)) {
++		if (w->state < 4 || !(info & INFO_MIC) || !(info & INFO_SECURE) || !(info & INFO_ENCRYPTED) ||
++		    data_length < 24 || length > 512) {
++			return A51WPA_IGNORED;
++		}
++		uint8_t check[512], digest[16], plain[256];
++		memcpy(check, frame, length);
++		memcpy(digest, frame + K_MIC, 16);
++		mic(w->ptk, check, length);
++		int mic_bad = memcmp(check + K_MIC, digest, 16) != 0;
++		memset(check, 0, sizeof(check));
++		if (mic_bad) {
++			return A51WPA_IGNORED;          /* silently discard forged/corrupt group rekey */
++		}
++		if ((size_t)data_length - 8 > sizeof(plain) ||
++		    a51wpa_unwrap(w->ptk + 16, frame + K_DATA, data_length, plain) != 0) {
++			memset(plain, 0, sizeof(plain));
++			return A51WPA_IGNORED;
++		}
++		int got_gtk = extract_gtk(w, plain, (size_t)data_length - 8);
++		memset(plain, 0, sizeof(plain));
++		if (!got_gtk) {
++			return A51WPA_IGNORED;
++		}
++		memcpy(w->gtk_rsc, frame + K_RSC, 8);
++		memcpy(w->replay, frame + K_REPLAY, 8);
++		w->have_replay = 1;
++		*out_length = reply(w, frame, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, out);
++		return A51WPA_G2;
++	}
++
+ 	if (!(info & INFO_MIC)) {
+ 		/* message 1: the ANonce. The PTK from it and our SNonce; message 2 carries our RSN element */
+ 		memcpy(w->anonce, frame + K_NONCE, 32);
+@@ -519,7 +579,9 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
+ 	memcpy(check, frame, length);
+ 	memcpy(digest, frame + K_MIC, 16);
+ 	mic(w->ptk, check, length);
+-	if (memcmp(check + K_MIC, digest, 16) != 0) {
++	int mic_bad = memcmp(check + K_MIC, digest, 16) != 0;
++	memset(check, 0, sizeof(check));
++	if (mic_bad) {
+ 		w->failure = "message 3's MIC is wrong: the passphrase or the SSID does not match";
+ 		return A51WPA_FAILED;
+ 	}
+@@ -529,33 +591,20 @@ a51wpa_rx(a51wpa_t *w, const uint8_t *frame, size_t length, uint8_t *out, size_t
+ 	}
+ 	uint8_t plain[256];
+ 	if ((size_t)data_length - 8 > sizeof(plain) || a51wpa_unwrap(w->ptk + 16, frame + K_DATA, data_length, plain) != 0) {
++		memset(plain, 0, sizeof(plain));
+ 		w->failure = "message 3's key data does not unwrap";
+ 		return A51WPA_FAILED;
+ 	}
+-	/* the elements: the GTK KDE is dd len 00-0f-ac 01, then key id (bits 0-1), a reserved byte, the GTK */
+-	w->gtk_length = 0;
+-	for (size_t e = 0; e + 2 <= (size_t)data_length - 8 && e + 2 + plain[e + 1] <= (size_t)data_length - 8;
+-	    e += 2 + plain[e + 1]) {
+-		if (plain[e] == 0xdd && plain[e + 1] >= 6 + 16 && plain[e + 2] == 0x00 && plain[e + 3] == 0x0f &&
+-		    plain[e + 4] == 0xac && plain[e + 5] == 0x01) {
+-			w->gtk_id = plain[e + 6] & 3;
+-			w->gtk_length = plain[e + 1] - 6;
+-			if (w->gtk_length > sizeof(w->gtk)) {
+-				w->gtk_length = sizeof(w->gtk);
+-			}
+-			memcpy(w->gtk, plain + e + 8, w->gtk_length);
+-		}
+-		if (plain[e] == 0xdd && plain[e + 1] == 0) {
+-			break;                          /* padding */
+-		}
+-	}
+-	if (w->gtk_length == 0) {
++	int got_gtk = extract_gtk(w, plain, (size_t)data_length - 8);
++	memset(plain, 0, sizeof(plain));
++	if (!got_gtk) {
+ 		w->failure = "message 3 carries no GTK";
+ 		return A51WPA_FAILED;
+ 	}
+ 	memcpy(w->gtk_rsc, frame + K_RSC, 8);
+ 	memcpy(w->replay, frame + K_REPLAY, 8);
+ 	*out_length = reply(w, frame, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, out);
++	memset(w->pmk, 0, sizeof(w->pmk));              /* PTK kept for GTK rekeying; PMK no longer needed */
+ 	w->state = 4;
+ 	return A51WPA_M4;
+ }
+diff --git a/platform/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/platform/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index b70208d..a209d98 100644
+--- a/platform/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/platform/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -466,6 +466,7 @@ static TUNABLE(uint32_t, gBLCurve, "fb_bl_curve", 1);
+ #define DSIM_PKTHDR             0x0058
+ #define DSIM_PAYLOAD            0x005C
+ #define DSIM_FIFOCTRL           0x0068
++#define  DSIM_FIFO_PL_EMPTY     (1u << 8)
+ #define  DSIM_FIFO_PL_FULL      (1u << 9)
+ #define  DSIM_FIFO_PH_EMPTY     (1u << 10)
+ #define  DSIM_FIFO_PH_FULL      (1u << 11)
+@@ -769,12 +770,15 @@ static inline uint32_t deconRead(vm_offset_t d, uint32_t offset);
+ static inline void deconWrite(vm_offset_t d, uint32_t offset, uint32_t value);
+ static void setNumber(OSDictionary * dict, const char * key, uint64_t value);
+ 
++static uint32_t gBLDBV, gBLNits16, gBLWrites, gBLTimeouts, gBLWrctrldOk, gBLReady;
++
+ bool
+ IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t length)
+ {
+ 	uint64_t began = mach_absolute_time(), limit;
+ 	uint32_t header;
+ 	bool longp = (type == DSI_DCS_LONG_WRITE);
++	uint32_t empty_mask = longp ? (DSIM_FIFO_PH_EMPTY | DSIM_FIFO_PL_EMPTY) : DSIM_FIFO_PH_EMPTY;
+ 
+ 	if (fDsim == 0) {
+ 		return false;
+@@ -800,7 +804,7 @@ IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t le
+ 		header = type | ((uint32_t) (length > 0 ? bytes[0] : 0) << 8) | ((uint32_t) (length > 1 ? bytes[1] : 0) << 16);
+ 	}
+ 	deconWrite(fDsim, DSIM_PKTHDR, header);
+-	while (!(deconRead(fDsim, DSIM_FIFOCTRL) & DSIM_FIFO_PH_EMPTY)) {
++	while ((deconRead(fDsim, DSIM_FIFOCTRL) & empty_mask) != empty_mask) {
+ 		if (mach_absolute_time() - began > limit) {
+ 			return false;
+ 		}
+@@ -809,6 +813,15 @@ IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t le
+ 	return true;
+ }
+ 
++static uint32_t
++nits16ToDBV(uint32_t nits16)
++{
++	uint32_t max16 = (uint32_t) kPanelMaxNits << 16;
++	uint32_t clamped = nits16 > max16 ? max16 : nits16;
++	uint32_t dbv = clamped == 0 ? 4 : 4 + (uint32_t) (((uint64_t) clamped * 1019) / max16);
++	return dbv > 1023 ? 1023 : dbv;
++}
++
+ void
+ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
+ {
+@@ -817,10 +830,7 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
+ 	}
+ 	uint32_t max16 = (uint32_t) kPanelMaxNits << 16;
+ 	uint32_t clamped = nits16 > max16 ? max16 : nits16;
+-	uint32_t dbv = clamped == 0 ? 4 : 4 + (uint32_t) (((uint64_t) clamped * 1019) / max16);
+-	if (dbv > 1023) {
+-		dbv = 1023;
+-	}
++	uint32_t dbv = nits16ToDBV(clamped);
+ 
+ 	IOLockLock(fDsimLock);
+ 	if (dbv != fBLDBVSent) {
+@@ -830,6 +840,7 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
+ 			ok = dsimPacket(DSI_DCS_SHORT_WRITE_1, wrctrld, sizeof(wrctrld));
+ 			if (ok) {
+ 				fBLWrctrldSent = true;
++				__atomic_store_n(&gBLWrctrldOk, 1u, __ATOMIC_RELAXED);
+ 			}
+ 		}
+ 		if (ok) {
+@@ -837,8 +848,14 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
+ 			ok = dsimPacket(DSI_DCS_LONG_WRITE, bl, sizeof(bl));
+ 			if (ok) {
+ 				fBLDBVSent = dbv;
++				__atomic_store_n(&gBLDBV, dbv, __ATOMIC_RELAXED);
++				__atomic_store_n(&gBLNits16, clamped, __ATOMIC_RELAXED);
++				__atomic_fetch_add(&gBLWrites, 1u, __ATOMIC_RELAXED);
+ 			}
+ 		}
++		if (!ok) {
++			__atomic_fetch_add(&gBLTimeouts, 1u, __ATOMIC_RELAXED);
++		}
+ 		static uint32_t blPrints;
+ 		if (blPrints++ < 16 || !ok) {
+ 			IOLog("MiniIOMobileFramebuffer: fb_bl: %u.%02u nits -> DBV %u (%s)\n",
+@@ -944,6 +961,27 @@ fb_bl_pct SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_bl_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
+     0, 0, fb_bl_pct, "I", "hardware OLED brightness permille (0..1000)");
+ 
++static int
++fb_bl_status SYSCTL_HANDLER_ARGS
++{
++	(void)oidp; (void)arg1; (void)arg2;
++	char text[192];
++	snprintf(text, sizeof(text),
++	    "mode=%u ready=%u wrctrld=%u dbv=%u nits16=%u pct=%d writes=%u timeouts=%u",
++	    gBL,
++	    __atomic_load_n(&gBLReady, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLWrctrldOk, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLDBV, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLNits16, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLPct, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLWrites, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gBLTimeouts, __ATOMIC_RELAXED));
++	return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_bl_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
++    0, 0, fb_bl_status, "A", "Exynos 9611 DSIM0 OLED backlight status (read-only)");
++
+ bool
+ AppleARMBacklight::takeBrightness(OSObject * value)
+ {
+@@ -957,6 +995,7 @@ AppleARMBacklight::takeBrightness(OSObject * value)
+ 		return false;
+ 	}
+ 	fValue = number->unsigned32BitValue() > kBacklightMax ? kBacklightMax : number->unsigned32BitValue();
++	__atomic_store_n(&gBLPct, (int) (((uint64_t) fValue * 1000 + kBacklightMax / 2) / kBacklightMax), __ATOMIC_RELAXED);
+ 	publishParameters();
+ 	if (fFB != NULL) {
+ 		fFB->brightnessRequest(legacyToNits16(fValue));
+@@ -1183,10 +1222,11 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		thread_deallocate(thread);
+ 	}
+ 	fDecon = deconRegisters();
+-	if (gBL != 0) {
++	if (gBL != 0 && fDecon != 0) {
+ 		fDsim = ml_io_map((vm_offset_t) DSIM0_PHYS, 0x1000);
+ 		fDsimLock = IOLockAlloc();
+ 		fBLDBVSent = ~0u;
++		__atomic_store_n(&gBLReady, (fDsim != 0 && fDsimLock != NULL) ? 1u : 0u, __ATOMIC_RELAXED);
+ 	}
+ 	if (fDecon != 0) {
+ 		fDeconTrig = gDeconTrig != 0;

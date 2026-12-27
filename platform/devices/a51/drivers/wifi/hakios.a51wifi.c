@@ -1067,6 +1067,18 @@ step7_take(const uint8_t *sig, uint32_t sig_length, const uint8_t *data, uint32_
 			int r = a51wpa_frame(f + 14, n - 14, out, &out_length);
 			if (r == 2 || r == 4) {
 				send_eapol(out, out_length, r == 4);
+			} else if (r == 6 && link.connected) {
+				/* Group Key Handshake (GTK rotation): reply with G2 and install the new group key. */
+				uint8_t tk[16], gtk[32], rsc[8];
+				int gtk_id = 0;
+				size_t gtk_length = a51wpa_keys(tk, gtk, &gtk_id, rsc);
+				send_eapol(out, out_length, false);
+				if (gtk_length >= 16 && gtk_length <= 32) {
+					send_key((uint16_t)gtk_id, 0, link.bssid, rsc, link.cipher_group, gtk, (uint32_t)gtk_length);
+				}
+				bzero(tk, sizeof(tk));
+				bzero(gtk, sizeof(gtk));
+				return;
 			}
 			if (r != 0) {
 				link.wpa_result = r;
@@ -1214,16 +1226,32 @@ static bool
 a51_wpa2_ccmp(const uint8_t *rsn, uint32_t length)
 {
 	static const uint8_t group_ccmp[] = { 0x00, 0x0f, 0xac, 4 };
+	static const uint8_t group_tkip[] = { 0x00, 0x0f, 0xac, 2 };
 	uint32_t at = 8;
 
 	if (length < 20 || rsn[0] != 0x30 || rsn[1] + 2u != length ||
-	    rsn[2] != 1 || rsn[3] != 0 || memcmp(rsn + 4, group_ccmp, sizeof(group_ccmp)) != 0) {
+	    rsn[2] != 1 || rsn[3] != 0 ||
+	    (memcmp(rsn + 4, group_ccmp, sizeof(group_ccmp)) != 0 &&
+	     memcmp(rsn + 4, group_tkip, sizeof(group_tkip)) != 0)) {
 		return false;
 	}
 	if (!rsn_has(rsn, length, &at, 4) || !rsn_has(rsn, length, &at, 2)) {
 		return false;
 	}
 	return at == length || (at + 2 <= length && !(rsn[at] & 0x40)); /* management frame protection required */
+}
+
+/* Build our 22-byte WPA2-PSK/CCMP RSN IE echoing the AP's group cipher (CCMP or TKIP for 2.4 GHz mixed APs). */
+static void
+a51_build_rsn(uint8_t out[22], const uint8_t group_cipher[4])
+{
+	static const uint8_t base[22] = {
+		0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+		0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+		0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00
+	};
+	memcpy(out, base, sizeof(base));
+	memcpy(out + 4, group_cipher, 4);
 }
 
 static void
@@ -1261,8 +1289,8 @@ wifi_step7(vm_offset_t mbox)
 		return;
 	}
 	memcpy(link.cipher_group, ap + 4, 4);
-	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
-		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
+	uint8_t rsn[22];
+	a51_build_rsn(rsn, link.cipher_group);
 
 	if (!have_pmk) {
 		a51wpa_pmk(psk, strlen(psk), (const uint8_t *)ssid, ssid_length, pmk);
@@ -1710,18 +1738,80 @@ svc_cancel_scan(void)
 	svc_event("scan cancel confirm %d", result);
 }
 
-/* Passive MLME-ADD-SCAN.req as step 6, over the requested channels. */
-static int
-svc_op_scan(const struct hakios_sta_scan *what)
+/*
+ * Build MLME-ADD-SCAN.req payload: Samsung timing IE, channel-list IE, and (when `active` is true) standard 802.11
+ * Probe Request elements (SSID + Supported Rates + Extended Supported Rates). Returns payload length, or 0 if no
+ * requested channels match or the buffer cannot hold the elements.
+ */
+static uint32_t
+a51_build_scan_data(const struct hakios_sta_scan *what, bool active, uint8_t *data, size_t data_cap)
 {
-	uint8_t req[36], data[260];
+	static const uint8_t timing[] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const uint8_t list_header[] = { 0xdd, 0x05, 0x00, 0x16, 0x32, 0x01, 0x02 };
+	static const uint8_t supp_rates[] = { 0x01, 0x08, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
+	static const uint8_t ext_rates[] = { 0x32, 0x04, 0x30, 0x48, 0x60, 0x6c };
 	uint32_t n = 0;
-	/* always passive for now: an active scan wants the probe request's elements (rates, capabilities) that wpa_supplicant
-	 * hands Samsung's driver, and the first one tried, without them, was followed by a silent firmware */
-	if (!svc_on || svc.phase == HAKIOS_STA_OFF) {
-		return ENETDOWN;
-	}
 
+	if (data_cap < sizeof(timing) + sizeof(list_header)) {
+		return 0;
+	}
+	memcpy(data + n, timing, sizeof(timing));
+	n += sizeof(timing);
+	uint32_t list = n;
+	memcpy(data + n, list_header, sizeof(list_header));
+	n += sizeof(list_header);
+	size_t reserve = 0;
+	if (active) {
+		size_t ssid_len = (what != NULL && what->ssid_length <= 32) ? what->ssid_length : 0;
+		reserve = 2 + ssid_len + sizeof(supp_rates) + sizeof(ext_rates);
+	}
+	for (int band = 0; band < 2; band++) {
+		const uint16_t *c = band ? svc_channels_5g : svc_channels_2g;
+		size_t count = band ? sizeof(svc_channels_5g) / 2 : sizeof(svc_channels_2g) / 2;
+		for (size_t i = 0; i < count; i++) {
+			uint16_t mhz = channel_mhz(c[i]);
+			bool wanted = what == NULL || what->frequency_count == 0;
+			for (unsigned k = 0; what != NULL && k < what->frequency_count && k < 64; k++) {
+				wanted |= what->frequencies[k] == mhz;
+			}
+			if (!wanted || n + 3 + reserve > data_cap) {
+				continue;
+			}
+			bool passive_only = !active || (band == 0 && c[i] > 11) || (band == 1 && channel_radar(c[i]));
+			data[n++] = (uint8_t)((2 * mhz) & 0xff);
+			data[n++] = (uint8_t)((2 * mhz) >> 8);
+			data[n++] = passive_only ? 0x01 : 0x00;         /* 0x01: FAPI_SCANPOLICY_PASSIVE; 0x00: active */
+		}
+	}
+	data[list + 1] = (uint8_t)(n - list - 2);
+	if (n - list == sizeof(list_header)) {
+		return 0;                                       /* none of the channels asked for */
+	}
+	if (active) {
+		uint8_t ssid_len = (what != NULL && what->ssid_length <= 32) ? what->ssid_length : 0;
+		data[n++] = 0x00;                               /* 802.11 SSID IE (directed or wildcard) */
+		data[n++] = ssid_len;
+		if (ssid_len > 0) {
+			memcpy(data + n, what->ssid, ssid_len);
+			n += ssid_len;
+		}
+		memcpy(data + n, supp_rates, sizeof(supp_rates));
+		n += sizeof(supp_rates);
+		memcpy(data + n, ext_rates, sizeof(ext_rates));
+		n += sizeof(ext_rates);
+	}
+	return n;
+}
+
+static int
+svc_scan_once(const struct hakios_sta_scan *what, bool active)
+{
+	uint8_t req[36], data[320];
+	uint32_t n = a51_build_scan_data(what, active, data, sizeof(data));
+
+	if (n == 0) {
+		return EINVAL;
+	}
 	bzero(req, sizeof(req));
 	req[0] = MLME_ADD_SCAN_REQ & 0xff;
 	req[1] = MLME_ADD_SCAN_REQ >> 8;
@@ -1732,34 +1822,6 @@ svc_op_scan(const struct hakios_sta_scan *what)
 	req[14] = 2;                                    /* full scan */
 	svc_station_address(req + 16);
 	req[22] = 0x04;                                 /* real-time reports */
-	static const uint8_t timing[] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-	memcpy(data + n, timing, sizeof(timing));
-	n += sizeof(timing);
-	uint32_t list = n;
-	static const uint8_t list_header[] = { 0xdd, 0x05, 0x00, 0x16, 0x32, 0x01, 0x02 };
-	memcpy(data + n, list_header, sizeof(list_header));
-	n += sizeof(list_header);
-	for (int band = 0; band < 2; band++) {
-		const uint16_t *c = band ? svc_channels_5g : svc_channels_2g;
-		size_t count = band ? sizeof(svc_channels_5g) / 2 : sizeof(svc_channels_2g) / 2;
-		for (size_t i = 0; i < count; i++) {
-			uint16_t mhz = channel_mhz(c[i]);
-			bool wanted = what == NULL || what->frequency_count == 0;
-			for (unsigned k = 0; what != NULL && k < what->frequency_count && k < 64; k++) {
-				wanted |= what->frequencies[k] == mhz;
-			}
-			if (!wanted || n + 3 > sizeof(data)) {
-				continue;
-			}
-			data[n++] = (uint8_t)((2 * mhz) & 0xff);
-			data[n++] = (uint8_t)((2 * mhz) >> 8);
-			data[n++] = 0x01;                         /* FAPI_SCANPOLICY_PASSIVE */
-		}
-	}
-	data[list + 1] = (uint8_t)(n - list - 2);
-	if (n - list == sizeof(list_header)) {
-		return EINVAL;                          /* none of the channels asked for */
-	}
 
 	if (svc_vif_lost && svc_vif_up) {
 		(void)svc_vif(false);
@@ -1809,9 +1871,35 @@ svc_op_scan(const struct hakios_sta_scan *what)
 	scan_last_error = error;
 	scan_last_cached = scan_cached;
 	lck_mtx_unlock(&scan_lock);
-	svc_event("scan: error %d, confirm %d, done %d, %u reports, %u new, %u cached",
-	    error, cfm, done, scan_frames, scan_count, scan_cached);
+	svc_event("scan (%s): error %d, confirm %d, done %d, %u reports, %u new, %u cached",
+	    active ? "active" : "passive", error, cfm, done, scan_frames, scan_count, scan_cached);
 	return error;
+}
+
+/* MLME-ADD-SCAN.req over requested channels; opt-in active scan (a51wifi_active_scan=1) falls back to passive on error. */
+static int
+svc_op_scan(const struct hakios_sta_scan *what)
+{
+	static uint32_t active_opt = 0;
+	static bool active_parsed = false;
+	static bool active_broken = false;
+
+	if (!svc_on || svc.phase == HAKIOS_STA_OFF) {
+		return ENETDOWN;
+	}
+	if (!active_parsed) {
+		PE_parse_boot_argn("a51wifi_active_scan", &active_opt, sizeof(active_opt));
+		active_parsed = true;
+	}
+	if (active_opt != 0 && !active_broken) {
+		int err = svc_scan_once(what, true);
+		if (err == 0 || err == EINVAL || !svc_on) {
+			return err;
+		}
+		active_broken = true;
+		svc_event("active scan failed (%d); falling back to passive scan", err);
+	}
+	return svc_scan_once(what, false);
 }
 
 static void
@@ -1888,7 +1976,7 @@ svc_op_join(const struct hakios_sta_join *what)
 	/* the access point: of that name (and that BSSID, if one is given), heard best (5 GHz counted 15 dB better: step 7
 	 * joined there, and the 2.4 GHz side answered NOT_ALLOWED); a scan first if none was heard; the next on a refusal */
 	int error = ENOENT;
-	static uint8_t tried[SCAN_MAX];
+	uint8_t tried[SCAN_MAX];
 	bzero(tried, sizeof(tried));
 	for (int attempt = 0; attempt < 3; attempt++) {
 		int result = svc_join_one(what, tried, attempt == 0);
@@ -1956,10 +2044,10 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan)
 	link_m4_at = 0;
 	memcpy(link.bssid, scan_cache[best].bssid, 6);
 	link.open = open;
-	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
-		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
+	uint8_t rsn[22];
 	if (!link.open) {
 		memcpy(link.cipher_group, scan_cache[best].rsn + 4, 4);
+		a51_build_rsn(rsn, link.cipher_group);
 		if (what->passphrase_length > 0) {
 			a51wpa_pmk((const char *)what->passphrase, what->passphrase_length, what->ssid, what->ssid_length, pmk);
 		} else {
@@ -2033,12 +2121,13 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan)
 			svc_disconnect();
 		}
 		a51wpa_forget();
-		/* keep VIF alive for retries */
+		/* Recreate the station VIF before the next attempt so a refused association does not taint retries. */
+		svc_vif_lost = true;
 		svc.phase = HAKIOS_STA_IDLE;
 		svc.last_error = error;
 		return error;
 	}
-	a51wpa_forget();
+	/* Keep a51wpa PTK/replay alive while connected so periodic AP GTK rekeying succeeds without disconnects. */
 	svc.phase = HAKIOS_STA_JOINED;
 	hakios_net_link_state(true);
 	svc_event("joined (%s); en0's link is up", link.open ? "open" : "WPA2, keys set");
@@ -2421,6 +2510,7 @@ svc_run(vm_offset_t mbox)
 			svc.phase = HAKIOS_STA_IDLE;
 			svc.last_error = ECONNRESET;
 			link.connected = false;
+			a51wpa_forget();
 			hakios_net_link_state(false);
 			hakios_sta_lost(ECONNRESET);
 			svc_vif_lost = true;            /* deleted and added again before the next join */

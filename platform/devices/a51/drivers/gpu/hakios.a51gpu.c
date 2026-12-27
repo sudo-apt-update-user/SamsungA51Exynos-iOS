@@ -451,6 +451,8 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
 extern uint64_t gic_v3_spi_count(uint32_t intid);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
+    thread_t *new_thread);
 
 /* iokit/Kernel/hakios.mali.cpp */
 extern void HakiosMaliStart(void);
@@ -659,21 +661,40 @@ as_command(uint32_t command)
 	mwr(AS_COMMAND(0), command);
 }
 
+/*
+ * Panfrost's lock_region() encoding: `width` is the log2 of the aligned region size (minimum 32 KB = 2^15).
+ * Mask `va` to `1 << width` BEFORE storing `width - 1` in the low bits, matching Mali LPAE / Bifrost TRM.
+ */
+static uint64_t
+mali_lock_region(uint64_t va, uint64_t size)
+{
+	if (size == 0) {
+		return 0;
+	}
+	uint64_t end = va + size;
+	if (end < va) {
+		end = ~0ull;
+	}
+	uint64_t diff = va ^ (end - 1);
+	uint32_t width = diff != 0 ? (uint32_t)(64 - __builtin_clzll(diff)) : 15u;
+	if (width < 15u) {
+		width = 15u;                    /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
+	}
+	if (width > 48u) {
+		width = 48u;
+	}
+	uint64_t base = va & ~((1ull << width) - 1);
+	return base | (uint64_t)(width - 1u);
+}
+
 /* Panfrost's lock_region() and FLUSH_PT: the GPU forgets what it knew of these entries (and a stalled access retries). */
 static void
 as_flush(uint64_t va, uint64_t size)
 {
-	uint64_t end = va + size, region;
-	uint32_t width = 64 - __builtin_clzll(va ^ (end - 1));
-
 	if (size == 0 || mali_as_faulty) {
 		return;
 	}
-	if (width < 15) {
-		width = 15;                     /* AS_LOCK_REGION_MIN_SIZE: 32 KB */
-	}
-	width -= 1;
-	region = (va & ~((1ull << width) - 1)) | width;
+	uint64_t region = mali_lock_region(va, size);
 	mwr(AS_LOCKADDR_LO(0), (uint32_t)region);
 	mwr(AS_LOCKADDR_HI(0), (uint32_t)(region >> 32));
 	as_command(AS_COMMAND_LOCK);
@@ -714,6 +735,7 @@ bool
 hakios_mali_map(uint64_t va, uint64_t phys, uint64_t size, bool noexec)
 {
 	bool ok = true;
+	uintptr_t dirty_line = 0;
 
 	lck_mtx_lock(&mali_lock);
 	for (uint64_t off = 0; off < size; off += 4096) {
@@ -723,7 +745,15 @@ hakios_mali_map(uint64_t va, uint64_t phys, uint64_t size, bool noexec)
 			ok = false;
 			break;
 		}
-		pte_set(pte, (phys + off) | MALI_PTE_LEAF | (noexec ? MALI_PTE_XN : 0));
+		*pte = (phys + off) | MALI_PTE_LEAF | (noexec ? MALI_PTE_XN : 0);
+		uintptr_t line = (uintptr_t)pte & ~(uintptr_t)63u;
+		if (dirty_line != 0 && dirty_line != line) {
+			__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
+		}
+		dirty_line = line;
+	}
+	if (dirty_line != 0) {
+		__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
 	}
 	__asm__ volatile ("dsb sy");
 	lck_mtx_unlock(&mali_lock);
@@ -741,13 +771,23 @@ hakios_mali_mapped(uint64_t va, uint64_t size)
 void
 hakios_mali_unmap(uint64_t va, uint64_t size)
 {
+	uintptr_t dirty_line = 0;
+
 	lck_mtx_lock(&mali_lock);
 	for (uint64_t off = 0; off < size; off += 4096) {
 		uint64_t *pte = mali_pte(va + off, false);
 
 		if (pte != NULL && *pte != 0) {
-			pte_set(pte, 0);
+			*pte = 0;
+			uintptr_t line = (uintptr_t)pte & ~(uintptr_t)63u;
+			if (dirty_line != 0 && dirty_line != line) {
+				__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
+			}
+			dirty_line = line;
 		}
+	}
+	if (dirty_line != 0) {
+		__asm__ volatile ("dc civac, %0" : : "r" (dirty_line) : "memory");
 	}
 	__asm__ volatile ("dsb sy");
 	as_flush(va, size);
@@ -892,6 +932,10 @@ mali_retire(bool ok)
 	mali_done_waiting = mali_queue_count != 0;
 	mali_completed = mali_running;
 	mali_running = 0;
+	/* Start the next queued chain before waking waiters so the GPU runs in parallel with userland wakeup. */
+	if (ok && mali_queue_count != 0 && !mali_reset_wanted) {
+		mali_start_next();
+	}
 	thread_wakeup((event_t)&mali_completed);
 }
 
@@ -900,10 +944,12 @@ uint32_t
 hakios_mali_submit(uint64_t jc, uint32_t requirements, bool window_server)
 {
 	uint32_t fence = 0;
+	bool wake_worker = false;
 
 	lck_mtx_lock(&mali_lock);
 	if (mali_kept && mali_queue_count < MALI_QUEUE && jc != 0) {
 		uint32_t at = (mali_queue_head + mali_queue_count) % MALI_QUEUE;
+		bool was_idle = (mali_running == 0);
 
 		fence = ++mali_submitted;
 		if (fence == 0) {
@@ -917,8 +963,13 @@ hakios_mali_submit(uint64_t jc, uint32_t requirements, bool window_server)
 			mali_window_server_jobs++;
 		}
 		mali_start_next();
+		wake_worker = was_idle && mali_running != 0 && !mali_irq_attached[1];
 	}
 	lck_mtx_unlock(&mali_lock);
+	if (wake_worker) {
+		os_atomic_or(&mali_irq_pending, 1u << 3, release);
+		thread_wakeup((event_t)&mali_irq_pending);
+	}
 	return fence;
 }
 
@@ -1277,33 +1328,6 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		uint32_t pending = os_atomic_xchg(&mali_irq_pending, 0, acquire);
 		uint64_t deadline;
 
-		if (report && mach_absolute_time() >= next_report) {
-			next_report = mach_absolute_time() + report_interval;
-			a51_report("a51gpu: kept GPU: %u jobs given, %u over, %u failed, %u queued; interrupts GPU %llu JOB %llu MMU %llu "
-			    "(attached %d%d%d); heap faults %u, resets %u; self-test: %s\n", mali_submitted, mali_completed,
-			    mali_failed, mali_queue_count, gic_v3_spi_count(IRQ_GPU), gic_v3_spi_count(IRQ_JOB),
-			    gic_v3_spi_count(IRQ_MMU), attached[0], attached[1], attached[2], mali_heap_faults, mali_resets,
-			    HakiosMaliSelfTest());
-			if (mali_clock_state[0]) {
-				a51_report("a51gpu: clock: %s\n", mali_clock_state);
-			}
-			{
-				uint64_t busy_ns, gap_ns;
-				absolutetime_to_nanoseconds(mali_busy_abs, &busy_ns);
-				absolutetime_to_nanoseconds(mali_gap_abs, &gap_ns);
-				a51_report("a51gpu: lately: %u chains, %llu us each on the GPU on the average; %u gaps between one done and the next "
-				    "started while it waited, %llu us each\n", mali_busy_jobs, mali_busy_jobs ? busy_ns / mali_busy_jobs / 1000 : 0,
-				    mali_gap_jobs, mali_gap_jobs ? gap_ns / mali_gap_jobs / 1000 : 0);
-				mali_busy_abs = mali_gap_abs = 0;
-				mali_busy_jobs = mali_gap_jobs = 0;
-			}
-			cpu_clocks_say();
-			tmu_say();
-			for (uint32_t t = mali_trouble_count > 4 ? mali_trouble_count - 4 : 0; t < mali_trouble_count; t++) {
-				a51_report("a51gpu: trouble %u of %u: %s\n", t + 1, mali_trouble_count, mali_trouble[t % 4]);
-			}
-		}
-
 		for (uint32_t i = 0; i < 3; i++) {
 			if ((pending & (1u << i)) && !mali_irq_seen[i]) {
 				mali_irq_seen[i] = true;
@@ -1330,11 +1354,59 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 				gic_v3_spi_unmask(IRQ_GPU + i);
 			}
 		}
+		/* Periodic status report runs AFTER active jobs are serviced so console I/O never stalls GPU scheduling. */
+		bool do_report = report && mach_absolute_time() >= next_report;
+		uint32_t r_sub = 0, r_comp = 0, r_fail = 0, r_q = 0, r_hf = 0, r_rst = 0, r_bj = 0, r_gj = 0, r_tc = 0;
+		uint64_t r_ba = 0, r_ga = 0;
+		if (do_report) {
+			next_report = mach_absolute_time() + report_interval;
+			r_sub = mali_submitted;
+			r_comp = mali_completed;
+			r_fail = mali_failed;
+			r_q = mali_queue_count;
+			r_hf = mali_heap_faults;
+			r_rst = mali_resets;
+			r_ba = mali_busy_abs;
+			r_ga = mali_gap_abs;
+			r_bj = mali_busy_jobs;
+			r_gj = mali_gap_jobs;
+			r_tc = mali_trouble_count;
+			mali_busy_abs = mali_gap_abs = 0;
+			mali_busy_jobs = mali_gap_jobs = 0;
+		}
+		if (do_report) {
+			lck_mtx_unlock(&mali_lock);
+			a51_report("a51gpu: kept GPU: %u jobs given, %u over, %u failed, %u queued; interrupts GPU %llu JOB %llu MMU %llu "
+			    "(attached %d%d%d); heap faults %u, resets %u; self-test: %s\n", r_sub, r_comp,
+			    r_fail, r_q, gic_v3_spi_count(IRQ_GPU), gic_v3_spi_count(IRQ_JOB),
+			    gic_v3_spi_count(IRQ_MMU), attached[0], attached[1], attached[2], r_hf, r_rst,
+			    HakiosMaliSelfTest());
+			if (mali_clock_state[0]) {
+				a51_report("a51gpu: clock: %s\n", mali_clock_state);
+			}
+			{
+				uint64_t busy_ns, gap_ns;
+				absolutetime_to_nanoseconds(r_ba, &busy_ns);
+				absolutetime_to_nanoseconds(r_ga, &gap_ns);
+				a51_report("a51gpu: lately: %u chains, %llu us each on the GPU on the average; %u gaps between one done and the next "
+				    "started while it waited, %llu us each\n", r_bj, r_bj ? busy_ns / r_bj / 1000 : 0,
+				    r_gj, r_gj ? gap_ns / r_gj / 1000 : 0);
+			}
+			cpu_clocks_say();
+			tmu_say();
+			for (uint32_t t = r_tc > 4 ? r_tc - 4 : 0; t < r_tc; t++) {
+				a51_report("a51gpu: trouble %u of %u: %s\n", t + 1, r_tc, mali_trouble[t % 4]);
+			}
+			if (os_atomic_load(&mali_irq_pending, acquire) != 0) {
+				continue;
+			}
+			lck_mtx_lock(&mali_lock);
+		}
 		/* while a chain runs, look again in 2 ms whether an interrupt came or not; otherwise sleep until one does */
 		clock_interval_to_deadline(mali_running ? 2 : 1000, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline((event_t)&mali_irq_pending, THREAD_UNINT, deadline);
 		lck_mtx_unlock(&mali_lock);
-		if (os_atomic_load(&mali_irq_pending, relaxed) != 0) {
+		if (os_atomic_load(&mali_irq_pending, acquire) != 0) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);
@@ -1349,7 +1421,8 @@ mali_start(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	thread_t thread;
 
-	if (kernel_thread_start(mali_worker, NULL, &thread) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(mali_worker, NULL, 92, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "a51gpu-worker");
 		thread_deallocate(thread);
 	}
 }

@@ -1,0 +1,41 @@
+name: Publish Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag name (e.g. v0.2-a51-m123)
+        required: true
+      title:
+        description: Release title
+        required: true
+      staging_branch:
+        description: Temporary branch containing release-assets/
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.staging_branch }}
+
+      - name: Verify release-assets checksums
+        run: |
+          cd release-assets
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          TITLE="${{ inputs.title }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target main --title "$TITLE" --notes-file release-assets/RELEASE_NOTES.md
+          fi
+          gh release upload "$TAG" release-assets/hakios-kernel release-assets/loader.efi release-assets/SHA256SUMS --clobber

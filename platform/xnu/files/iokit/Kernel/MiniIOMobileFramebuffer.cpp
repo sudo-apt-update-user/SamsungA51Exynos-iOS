@@ -466,6 +466,7 @@ static TUNABLE(uint32_t, gBLCurve, "fb_bl_curve", 1);
 #define DSIM_PKTHDR             0x0058
 #define DSIM_PAYLOAD            0x005C
 #define DSIM_FIFOCTRL           0x0068
+#define  DSIM_FIFO_PL_EMPTY     (1u << 8)
 #define  DSIM_FIFO_PL_FULL      (1u << 9)
 #define  DSIM_FIFO_PH_EMPTY     (1u << 10)
 #define  DSIM_FIFO_PH_FULL      (1u << 11)
@@ -769,12 +770,15 @@ static inline uint32_t deconRead(vm_offset_t d, uint32_t offset);
 static inline void deconWrite(vm_offset_t d, uint32_t offset, uint32_t value);
 static void setNumber(OSDictionary * dict, const char * key, uint64_t value);
 
+static uint32_t gBLDBV, gBLNits16, gBLWrites, gBLTimeouts, gBLWrctrldOk, gBLReady;
+
 bool
 IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t length)
 {
 	uint64_t began = mach_absolute_time(), limit;
 	uint32_t header;
 	bool longp = (type == DSI_DCS_LONG_WRITE);
+	uint32_t empty_mask = longp ? (DSIM_FIFO_PH_EMPTY | DSIM_FIFO_PL_EMPTY) : DSIM_FIFO_PH_EMPTY;
 
 	if (fDsim == 0) {
 		return false;
@@ -800,13 +804,22 @@ IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t le
 		header = type | ((uint32_t) (length > 0 ? bytes[0] : 0) << 8) | ((uint32_t) (length > 1 ? bytes[1] : 0) << 16);
 	}
 	deconWrite(fDsim, DSIM_PKTHDR, header);
-	while (!(deconRead(fDsim, DSIM_FIFOCTRL) & DSIM_FIFO_PH_EMPTY)) {
+	while ((deconRead(fDsim, DSIM_FIFOCTRL) & empty_mask) != empty_mask) {
 		if (mach_absolute_time() - began > limit) {
 			return false;
 		}
 		IODelay(10);
 	}
 	return true;
+}
+
+static uint32_t
+nits16ToDBV(uint32_t nits16)
+{
+	uint32_t max16 = (uint32_t) kPanelMaxNits << 16;
+	uint32_t clamped = nits16 > max16 ? max16 : nits16;
+	uint32_t dbv = clamped == 0 ? 4 : 4 + (uint32_t) (((uint64_t) clamped * 1019) / max16);
+	return dbv > 1023 ? 1023 : dbv;
 }
 
 void
@@ -817,10 +830,7 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
 	}
 	uint32_t max16 = (uint32_t) kPanelMaxNits << 16;
 	uint32_t clamped = nits16 > max16 ? max16 : nits16;
-	uint32_t dbv = clamped == 0 ? 4 : 4 + (uint32_t) (((uint64_t) clamped * 1019) / max16);
-	if (dbv > 1023) {
-		dbv = 1023;
-	}
+	uint32_t dbv = nits16ToDBV(clamped);
 
 	IOLockLock(fDsimLock);
 	if (dbv != fBLDBVSent) {
@@ -830,6 +840,7 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
 			ok = dsimPacket(DSI_DCS_SHORT_WRITE_1, wrctrld, sizeof(wrctrld));
 			if (ok) {
 				fBLWrctrldSent = true;
+				__atomic_store_n(&gBLWrctrldOk, 1u, __ATOMIC_RELAXED);
 			}
 		}
 		if (ok) {
@@ -837,7 +848,13 @@ IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
 			ok = dsimPacket(DSI_DCS_LONG_WRITE, bl, sizeof(bl));
 			if (ok) {
 				fBLDBVSent = dbv;
+				__atomic_store_n(&gBLDBV, dbv, __ATOMIC_RELAXED);
+				__atomic_store_n(&gBLNits16, clamped, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&gBLWrites, 1u, __ATOMIC_RELAXED);
 			}
+		}
+		if (!ok) {
+			__atomic_fetch_add(&gBLTimeouts, 1u, __ATOMIC_RELAXED);
 		}
 		static uint32_t blPrints;
 		if (blPrints++ < 16 || !ok) {
@@ -944,6 +961,27 @@ fb_bl_pct SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_bl_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
     0, 0, fb_bl_pct, "I", "hardware OLED brightness permille (0..1000)");
 
+static int
+fb_bl_status SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[192];
+	snprintf(text, sizeof(text),
+	    "mode=%u ready=%u wrctrld=%u dbv=%u nits16=%u pct=%d writes=%u timeouts=%u",
+	    gBL,
+	    __atomic_load_n(&gBLReady, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLWrctrldOk, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLDBV, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLNits16, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLPct, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLWrites, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gBLTimeouts, __ATOMIC_RELAXED));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_bl_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    0, 0, fb_bl_status, "A", "Exynos 9611 DSIM0 OLED backlight status (read-only)");
+
 bool
 AppleARMBacklight::takeBrightness(OSObject * value)
 {
@@ -957,6 +995,7 @@ AppleARMBacklight::takeBrightness(OSObject * value)
 		return false;
 	}
 	fValue = number->unsigned32BitValue() > kBacklightMax ? kBacklightMax : number->unsigned32BitValue();
+	__atomic_store_n(&gBLPct, (int) (((uint64_t) fValue * 1000 + kBacklightMax / 2) / kBacklightMax), __ATOMIC_RELAXED);
 	publishParameters();
 	if (fFB != NULL) {
 		fFB->brightnessRequest(legacyToNits16(fValue));
@@ -1183,10 +1222,11 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_deallocate(thread);
 	}
 	fDecon = deconRegisters();
-	if (gBL != 0) {
+	if (gBL != 0 && fDecon != 0) {
 		fDsim = ml_io_map((vm_offset_t) DSIM0_PHYS, 0x1000);
 		fDsimLock = IOLockAlloc();
 		fBLDBVSent = ~0u;
+		__atomic_store_n(&gBLReady, (fDsim != 0 && fDsimLock != NULL) ? 1u : 0u, __ATOMIC_RELAXED);
 	}
 	if (fDecon != 0) {
 		fDeconTrig = gDeconTrig != 0;

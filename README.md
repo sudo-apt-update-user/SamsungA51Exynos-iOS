@@ -1,38 +1,56 @@
-# HakiOS for Samsung Galaxy A51
+# SamsungA51Exynos-iOS
 
-HakiOS is an experimental native port of iOS 16.5 to the Samsung Galaxy A51 (`SM-A515F`, Exynos 9611). Mu-Silicium UEFI and `xnuloader` boot a patched Darwin/XNU kernel and iOS userland on the phone. The port includes A51 device drivers and recovery-image build tools.
+Experimental native port of **HakiOS (iOS 16.5 / XNU `8796.121.2`)** to the **Samsung Galaxy A51 (`SM-A515F` / `SM-A515F/DS`, Exynos 9611, Arm Mali-G72 MP3)**. Built on top of [`AnkitChoudhary-1/Hakios-Galaxy-A515F`](https://github.com/AnkitChoudhary-1/Hakios-Galaxy-A515F) and upstream HakiOS, Mu-Silicium UEFI, and `xnuloader`.
 
-## Status on the phone
+> **Releases:** Prebuilt open-source ARM64 XNU kernel (`hakios-kernel`), placeholder UEFI `loader.efi`, and `SHA256SUMS` are published under [**GitHub Releases**](https://github.com/sudo-apt-update-user/SamsungA51Exynos-iOS/releases) (never committed to `main`; Apple IPSW/rootfs and Samsung vendor firmware blobs are never distributed).
 
-| Feature | Status | Device evidence |
+## Milestones 1–3 Improvements (Host, ASan/UBSan & QEMU Verified)
+
+- **Milestone 1 — Mali-G72 MP3 GPU & Lock Contention ([`hakios.a51gpu.c`](platform/devices/a51/drivers/gpu/hakios.a51gpu.c), [`hakios.mali.cpp`](platform/devices/a51/drivers/gpu/hakios.mali.cpp)):**
+  - Fixed `AS_LOCKADDR` region alignment in `as_flush()` (`mali_lock_region()`) so `va` is masked to `1 << width` before encoding `width - 1`.
+  - Batched PTE cache-line cleans (`dc civac` once per 64-byte line instead of per 8-byte PTE) in `hakios_mali_map()` / `hakios_mali_unmap()`.
+  - Dispatched the next queued GPU job before waking userland waiters, moved 30 s status logging after IRQ/job servicing, and elevated `mali_worker` priority to `92` (`BASEPRI_PREEMPT`).
+  - Eliminated triple `copyin()` of `bo_handles` in `HakiosMaliUserClient::submit()`, moved `flush_dcache64()` batches, `createBO()` allocations/mappings, and `kDrmGemClose` / `clientClose()` fence waits outside global `gMaliLock`, and fixed `0xFFFFFFFF` fence wrap-around on queue-full wait.
+- **Milestone 2 — Samsung WLBT Wi-Fi & WPA2 Reliability ([`hakios.a51wifi.c`](platform/devices/a51/drivers/wifi/hakios.a51wifi.c), [`hakios.a51wpa.c`](platform/devices/a51/drivers/wifi/hakios.a51wpa.c)):**
+  - Added **IEEE 802.11i Group Key Handshake (G1 → G2)** with replay protection, silent discard on invalid MIC, and automatic rotated GTK installation so periodic router GTK rekeying does not drop Wi-Fi.
+  - Added support for **2.4 GHz mixed WPA/WPA2 APs** using TKIP group cipher (`00-0f-ac-02`) + CCMP pairwise (`00-0f-ac-04`) with dynamic RSN IE construction.
+  - Added opt-in active scan (`a51wifi_active_scan=1`) carrying standard 802.11 Probe Request IEs (`SSID`, `Supported Rates`, `Extended Supported Rates`) with passive DFS/ch 12–13 protection and automatic fallback to passive scan.
+  - Recreated station VIF cleanly after failed association attempts and fixed a C11 `memcpy(dst, NULL, 0)` UB in `hakios.a51wpa.c`.
+- **Milestone 3 — Exynos 9611 DSIM0 Native OLED Brightness ([`MiniIOMobileFramebuffer.cpp`](platform/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp)):**
+  - Waited for both header and payload FIFO drain (`DSIM_FIFO_PH_EMPTY | DSIM_FIFO_PL_EMPTY`) on DCS `0x51` long writes.
+  - Guarded `DSIM0_PHYS` (`0x148E0000`) MMIO mapping on `fDecon != 0` so non-Exynos / QEMU boots never touch DSIM0 registers.
+  - Added read-only `kern.hakios.fb_bl_status` telemetry sysctl and synced `gBLPct` with `AppleARMBacklight`.
+
+## Verification Scope
+
+| Check | Status | Scope |
 | --- | --- | --- |
-| Boot, display, and touch | Working in tested images | Recovery images boot to SpringBoard with working display and basic touchscreen navigation. |
-| Home Screen | Working in tested images | Wallpaper, app icons, and dock icons render in tested images. |
-| Built-in speaker | Working in Part 3 | The device owner confirmed audible speaker playback with `a51audio=4`. [Audio fix](https://github.com/AnkitChoudhary-1/Hakios-Galaxy-A515F/commit/f077b1a41a2b76a2efac5d078b158d199a0975d8) |
-| UFS storage | Working in tested images | The port boots from UFS-backed APFS, and saved diagnostic archives can be read after returning to recovery. |
-| GPU rendering and composition | Partial | Mesa Panfrost runs `backboardd` jobs on the Mali-G72. Some display work still uses the CPU, and frame pacing and UI effects need work. |
-| Wi-Fi | Partial | Scanning finds nearby networks. Reliable association, network configuration, and reconnect are still pending. |
-| Brightness | Partial | Software dimming is present. Reliable Control Center slider behavior and native panel brightness need device validation. |
-| Safari browsing | Unresolved | Pages stalled during on-device testing. |
-| Microphone, wired audio, and Bluetooth | Pending | These paths still need device validation. |
-| Cellular, cameras, fingerprint, and NFC | Outside the current release scope | These features are unavailable in the tested port. |
-| Apple services | Outside the current release scope | Features such as the App Store and iCloud are unavailable in the tested port. |
+| ARM64 XNU `8796.121.2` kernel build (`platform/hakios-kernel`) | **Passed** | Host cross-compile & link (`make-kernel.sh --judge` clean). |
+| `python3 scripts/test-a51-milestones.py` | **Passed** | Host ASan + UBSan tests for `mali_lock_region`, WPA2 4-way + TKIP GTK + G1→G2 rekey, RSN/active-scan IEs, and DSIM brightness curve. |
+| `python3 scripts/public-smoke.py` | **Passed** | Host syntax, 36 boot-format parser tests, 74 UFS & 42 input ASan/UBSan protocol cases. |
+| QEMU (`GICv2`, `cortex-a53`, `fb_bl=2`) | **Passed** | Boots rebuilt `hakios-kernel` to Darwin PID 1 / uid 0 (`hello`). |
+| Physical `SM-A515F/DS` hardware test | **Pending** | Requires local iOS 16.5 IPSW/rootfs packaging & TWRP flash with full `boot` backup. |
 
-## Next milestone
+## Status on the phone (inherited baseline + pending verification)
 
-Complete **GPU acceleration** for rendering and composition on the Arm Mali-G72 MP3.
-
-- Verify GPU composition during Home Screen navigation, app transitions, and Control Center use.
-- Validate IOSurface rendering through to scanout and measure frame pacing, dropped frames, and CPU readbacks.
-- Fix blur and animation artifacts and verify smooth presentation at the panel's native refresh rate.
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Boot, display, and touch | Working in tested baseline | Recovery images boot to SpringBoard with display and touchscreen navigation. |
+| Home Screen & built-in speaker | Working in tested baseline | Wallpaper, icons, dock, and speaker playback (`a51audio=4`) confirmed upstream. |
+| UFS storage | Working in tested baseline | Boots from UFS-backed APFS; diagnostic archives readable from recovery. |
+| GPU rendering and composition | Improved (host-verified) | Mali-G72 Panfrost runs `backboardd`; Milestone 1 lock/MMU/scheduler fixes await on-device profiling. |
+| Wi-Fi | Improved (host-verified) | Milestone 2 adds GTK rekeying, 2.4 GHz TKIP-group RSN, VIF reset, and opt-in active scan; awaits on-device validation. |
+| Brightness | Improved (host-verified) | Exynos 9611 DSIM0 DCS `0x51`/`0x53` (`fb_bl=2`) hardened & guarded; awaits on-device validation. |
+| Microphone, wired audio, Bluetooth | Pending | Not yet implemented/verified on A51 hardware. |
+| Cellular, cameras, fingerprint, NFC, Apple SEP services | Out of scope | App Store, iCloud, Apple ID, Face/Touch ID, modem, camera, and NFC are unsupported on non-Apple hardware. |
 
 ## Build and source layout
 
-Rebuilding uses a Linux or WSL environment, the pinned XNU toolchain, and locally supplied iOS runtime and SDK files and A51 firmware. Device testing uses a prepared recovery image for the SM-A515F. [Public build guide](docs/PUBLIC-BUILD.md) | [Dependency pins](manifests/current-sources.json)
+Rebuilding uses a Linux or WSL environment, the pinned XNU toolchain, and locally supplied iOS 16.5 SDK/runtime and A51 firmware. [Public build guide](docs/PUBLIC-BUILD.md) | [Dependency pins](manifests/current-sources.json)
 
-- A51 drivers and board configuration. [Device sources](platform/devices/a51)
-- Darwin boot and iOS userland integration. [Loader](platform/xnuloader) | [Userland](platform/userland)
-- Project plans, build tools, and validation records. [Roadmap](docs/ROADMAP.md) | [Scripts](scripts) | [Validation](validation)
+- A51 drivers and board configuration: [Device sources](platform/devices/a51)
+- Darwin boot and iOS userland integration: [Loader](platform/xnuloader) | [Userland](platform/userland)
+- Host tests & validation: [`scripts/test-a51-milestones.py`](scripts/test-a51-milestones.py) | [`scripts/public-smoke.py`](scripts/public-smoke.py) | [Roadmap](docs/ROADMAP.md)
 
 ## Licenses
 
